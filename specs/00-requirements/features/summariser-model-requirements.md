@@ -40,21 +40,42 @@ Acceptance criteria:
 
 Source: user requirement.
 
-## R-SUMMODEL-003: Selection is discoverable and filterable
+## R-SUMMODEL-003: Selection is discoverable and searchable
 
 Priority: must
 
-Statement: `/compact-model` opens a picker; `/compact-model <query>` filters
-candidates with the same fuzzy semantics as qi's `/model` picker, and argument
-completion offers the same candidates while typing.
+Statement: `/compact-model` opens a picker that accepts a typed query and
+re-ranks candidates live, using the same search text construction and fuzzy
+semantics as qi's `/model` selector. `/compact-model <query>` filters
+candidates with the same semantics, and argument completion offers the same
+candidates while typing.
 
 Acceptance criteria:
 
-- Typing `/compact-model` and a partial provider or model name narrows the list.
-- Tab completion offers subcommands for a bare prefix and models for a query.
-- Each candidate shows its context window and output budget.
+- AC1: Typing inside the picker narrows the visible candidates without leaving
+ the picker.
+- AC2: After any change to the query, the highlighted candidate is the FIRST
+ filtered candidate. The previous highlight index is never clamped into the new
+ result set.
+- AC3: For the query `openai/gpt-5` with both `openai/gpt-5` and
+ `openrouter/openai/gpt-5` present, the former ranks first.
+- AC4: A candidate whose model id contains `/` is still reachable by typing its
+ bare id.
+- AC5: Clearing the query restores the full candidate list in the default order
+ (output budget descending).
+- AC6: Escape cancels without changing the persisted selection.
+- AC7: Where the host offers no searchable picker, the command degrades to a
+ two-level provider-then-model drill-down that reaches every candidate in at
+ most two selections.
+- AC8: Each candidate shows its context window and output budget.
+- AC9: Tab completion offers subcommands for a bare prefix and models for a
+ query, in the same order as the picker.
 
-Source: user requirement.
+Source: user report. Search semantics mirror
+`packages/coding-agent/src/modes/interactive/model-search.ts`
+(`getModelSelectorSearchText`) and the selection-reset behaviour of
+`packages/coding-agent/src/modes/interactive/components/model-selector.ts`
+(qi regression `7209`).
 
 ## R-SUMMODEL-004: Resolution precedence is deterministic and inspectable
 
@@ -209,3 +230,26 @@ Acceptance criteria:
   handlers.
 
 Source: qi extension loader contract.
+
+## R-SUMMODEL-014: Search parity is derived, not duplicated
+
+Priority: should
+
+Statement: The extension's model search text construction is byte-identical in
+behaviour to qi's selector search, and the source of truth for that
+construction is named in a code comment so drift is visible.
+
+Rationale: `packages/coding-agent/src/modes/interactive/model-search.ts` is not
+an exported surface, so the two pure functions are mirrored locally. A mirror
+without a named source of truth silently drifts.
+
+Acceptance criteria:
+
+- AC1: `src/search.ts` carries a comment naming `model-search.ts` and both
+ function names.
+- AC2: A test asserts our search text equals the expected string for a fixture
+ model, so any change to the format fails loudly.
+- AC3: If the host later exports the function, the local mirror is replaced and
+ this requirement is marked superseded.
+
+Source: design.

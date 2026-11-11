@@ -14,6 +14,10 @@
 | W-08 | Loader smoke test against the real host loader | W-05, W-06 | R-SUMMODEL-013 | `discoverAndLoadExtensions` script |
 | W-09 | Install smoke test via `qi install <local path>` | W-08 | ADR 0002 | manual command |
 | W-10 | README and changelog | W-05, W-06 | - | review |
+| W-11 | Search text mirror (`src/search.ts`) and selector-variant ranking in `filterCandidates` | W-04 | R-SUMMODEL-003, R-SUMMODEL-014 | `test/search.test.ts`, `test/candidates.test.ts` |
+| W-12 | Searchable `ModelPickerComponent` rendered through `ctx.ui.custom`, with live filter and row-0 reset | W-05, W-11 | R-SUMMODEL-003 | `test/picker.test.ts`, `test/command.test.ts` |
+| W-13 | Two-level provider-then-model drill-down fallback over plain `ctx.ui.select`, with paging | W-05, W-11 | R-SUMMODEL-003 | `test/command.test.ts` |
+| W-14 | Tests and docs for picker search, ranking, drill-down, and paging | W-11, W-12, W-13 | R-SUMMODEL-003, R-SUMMODEL-014 | `bun run test`, `bun run check` |
 
 ## Verification strategy
 
@@ -41,4 +45,7 @@ nothing else needs reverting.
 - Adding a qi-side compatibility-manifest entry.
 - npm publishing and release automation.
 - Interactive TUI verification (no tmux available in the build environment);
-  the picker path is covered by unit tests against `ctx.ui.select`.
+  the picker path is covered by unit tests against `ctx.ui.select` and
+ `ctx.ui.custom`.
+- Modifying qi's `ModelSelectorComponent` or `model-search.ts`; this repository
+ mirrors the two pure search functions and never edits the host.
