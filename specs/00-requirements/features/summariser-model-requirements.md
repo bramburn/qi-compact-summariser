@@ -253,3 +253,26 @@ Acceptance criteria:
  this requirement is marked superseded.
 
 Source: design.
+## R-SUMMODEL-015: The TUI picker is the host's model selector
+
+Priority: must
+
+Statement: In TUI mode, `/compact-model` renders the host's own
+`ModelSelectorComponent` - the component `/model` and the settings model
+submenus render - rather than an extension-drawn picker.
+
+Acceptance criteria:
+
+- AC1: The rendered component is an instance of the host's
+ `ModelSelectorComponent`; the extension does not reproduce its chrome.
+- AC2: The selector is opened with `skipHeaderWrite` set, so choosing a
+ summariser never rewrites the session model header.
+- AC3: `/compact-model <query>` pre-fills the selector's search input, matching
+ `/model <query>`.
+- AC4: The selector is opened with an empty scoped-model list.
+- AC5: When the host cannot supply the selector (no custom-component slot, no
+ reachable `ModelRuntime`, or a non-TUI mode), the command degrades to the
+ extension's own searchable picker and then to the two-level drill-down, in that
+ order.
+
+Source: user report - the custom picker did not look like qi's `/model`.

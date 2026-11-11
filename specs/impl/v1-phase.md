@@ -18,6 +18,7 @@
 | W-12 | Searchable `ModelPickerComponent` rendered through `ctx.ui.custom`, with live filter and row-0 reset | W-05, W-11 | R-SUMMODEL-003 | `test/picker.test.ts`, `test/command.test.ts` |
 | W-13 | Two-level provider-then-model drill-down fallback over plain `ctx.ui.select`, with paging | W-05, W-11 | R-SUMMODEL-003 | `test/command.test.ts` |
 | W-14 | Tests and docs for picker search, ranking, drill-down, and paging | W-11, W-12, W-13 | R-SUMMODEL-003, R-SUMMODEL-014 | `bun run test`, `bun run check` |
+| W-15 | Host model selector reuse through `ctx.ui.custom`, with runtime resolution and ordered fallbacks | W-05, W-12, W-13 | R-SUMMODEL-015 | `test/host-picker.test.ts`, `test/command-host-picker.test.ts` |
 
 ## Verification strategy
 
@@ -44,8 +45,9 @@ nothing else needs reverting.
 - Reading or writing the DeepSeek harness `replayPrefixSummarisation` setting.
 - Adding a qi-side compatibility-manifest entry.
 - npm publishing and release automation.
-- Interactive TUI verification (no tmux available in the build environment);
-  the picker path is covered by unit tests against `ctx.ui.select` and
- `ctx.ui.custom`.
+- Interactive TUI verification (no tmux available in the build environment).
+  The picker path is covered by unit tests against `ctx.ui.select` and
+  `ctx.ui.custom`, and by tests that construct and drive the real host
+  `ModelSelectorComponent` without a terminal.
 - Modifying qi's `ModelSelectorComponent` or `model-search.ts`; this repository
  mirrors the two pure search functions and never edits the host.
