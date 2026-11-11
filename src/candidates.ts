@@ -10,8 +10,12 @@
 import type { Api, Model } from "@bramburn/qi-ai";
 import type { ModelRegistry } from "@bramburn/qi-coding-agent";
 import { fuzzyFilter } from "@bramburn/qi-tui";
+import { getModelSelectorSearchText } from "./search.ts";
 
 export const MAX_PICKER_OPTIONS = 300;
+
+/** Rows rendered at once by the searchable picker; the full list stays filterable. */
+export const PICKER_VIEWPORT_ROWS = 12;
 
 export interface Candidate {
 	provider: string;
@@ -21,7 +25,10 @@ export interface Candidate {
 	contextWindow: number;
 	maxTokens: number;
 	reasoning: boolean;
-	/** Text used for fuzzy matching, mirroring the `/model` picker. */
+	/**
+	 * Text used for fuzzy matching. Built with `getModelSelectorSearchText` from
+	 * `src/search.ts`, which mirrors qi's `/model` selector variant.
+	 */
 	searchText: string;
 	/** Single-line description shown next to the option. */
 	detail: string;
@@ -53,7 +60,7 @@ function toCandidate(model: Model<Api>): Candidate {
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
 		reasoning: model.reasoning,
-		searchText: `${model.provider}/${model.id} ${model.name}`,
+		searchText: getModelSelectorSearchText({ id: model.id, provider: model.provider, name: model.name }),
 		detail: parts.join(", "),
 		ref: `${model.provider}/${model.id}`,
 	};
@@ -74,11 +81,50 @@ export function collectCandidates(registry: ModelRegistry): Candidate[] {
 		});
 }
 
-/** Fuzzy filtering with the same semantics as the `/model` picker. */
+/**
+ * Fuzzy filtering with the same semantics as qi's `/model` picker.
+ *
+ * `fuzzyFilter` supplies the ranking; ties are broken by the incoming order, which
+ * `collectCandidates` already makes deterministic (output budget desc, then provider,
+ * then id). Callers must reset any highlight to index 0 when the query changes -
+ * never clamp a stale index into the shorter result set.
+ */
 export function filterCandidates(candidates: Candidate[], query: string): Candidate[] {
 	const trimmed = query.trim();
 	if (!trimmed) return candidates;
 	return fuzzyFilter(candidates, trimmed, (candidate) => candidate.searchText);
+}
+
+/** Ranked candidates for a query, using the selector search text. Empty query returns all. */
+export function searchCandidates(candidates: Candidate[], query: string): Candidate[] {
+	return filterCandidates(candidates, query);
+}
+
+/** Stable display label. Not unique - never use as a map key (see openPicker bug note). */
+export function candidateLabel(candidate: Candidate): string {
+	return `${candidate.ref} — ${candidate.detail}`;
+}
+
+export interface SelectOption {
+	label: string;
+	candidate: Candidate;
+}
+
+/**
+ * Unique labels for `ctx.ui.select`, paired with their candidate by position.
+ *
+ * Labels are not unique on their own (two registry entries can render the same
+ * `ref - detail`). Duplicate labels get a numeric suffix so every candidate stays
+ * selectable and lookup can never collapse two rows into one.
+ */
+export function buildSelectOptions(candidates: Candidate[]): SelectOption[] {
+	const counts = new Map<string, number>();
+	return candidates.map((candidate) => {
+		const base = candidateLabel(candidate);
+		const seen = (counts.get(base) ?? 0) + 1;
+		counts.set(base, seen);
+		return { label: seen === 1 ? base : `${base} (${seen})`, candidate };
+	});
 }
 
 export function describeCandidate(candidate: Candidate): string {
