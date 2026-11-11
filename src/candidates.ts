@@ -49,7 +49,8 @@ export function formatTokens(tokens: number): string {
 	return String(tokens);
 }
 
-function toCandidate(model: Model<Api>): Candidate {
+/** Build a candidate from any registry model, including one the host selector returned. */
+export function toCandidate(model: Model<Api>): Candidate {
 	const parts = [`ctx ${formatTokens(model.contextWindow)}`, `out ${formatTokens(model.maxTokens)}`];
 	if (model.reasoning) parts.push("reasoning");
 	return {
