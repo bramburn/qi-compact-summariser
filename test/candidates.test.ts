@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { collectCandidates, filterCandidates, formatTokens, summaryBudget } from "../src/candidates.ts";
+import {
+	buildSelectOptions,
+	candidateLabel,
+	collectCandidates,
+	filterCandidates,
+	formatTokens,
+	summaryBudget,
+} from "../src/candidates.ts";
 import { fakeModel, fakeRegistry } from "./helpers.ts";
 
 describe("formatTokens", () => {
@@ -63,6 +70,70 @@ describe("filterCandidates", () => {
 
 	it("returns nothing for an unmatched query", () => {
 		expect(filterCandidates(candidates, "zzzzz")).toEqual([]);
+	});
+});
+
+describe("filterCandidates ranking", () => {
+	it("ranks an exact provider-prefixed query above a proxy-provider id", () => {
+		const candidates = collectCandidates(
+			fakeRegistry({
+				models: [
+					fakeModel("openrouter", "openai/gpt-5", { name: "OpenAI: GPT-5" }),
+					fakeModel("openai", "gpt-5", { name: "GPT-5" }),
+				],
+			}).registry,
+		);
+		const refs = filterCandidates(candidates, "openai/gpt-5").map((candidate) => candidate.ref);
+		expect(refs).toContain("openai/gpt-5");
+		expect(refs).toContain("openrouter/openai/gpt-5");
+		expect(refs[0]).toBe("openai/gpt-5");
+	});
+
+	it("still reaches a slashed model id by its bare id", () => {
+		const candidates = collectCandidates(
+			fakeRegistry({ models: [fakeModel("openrouter", "openai/gpt-5", { name: "OpenAI: GPT-5" })] }).registry,
+		);
+		expect(filterCandidates(candidates, "gpt-5").map((candidate) => candidate.ref)).toEqual([
+			"openrouter/openai/gpt-5",
+		]);
+	});
+
+	it("returns the full list in default order for an empty query", () => {
+		const candidates = collectCandidates(
+			fakeRegistry({
+				models: [
+					fakeModel("beta", "small", { maxTokens: 4_096 }),
+					fakeModel("alpha", "big", { maxTokens: 32_000 }),
+				],
+			}).registry,
+		);
+		expect(filterCandidates(candidates, "  ").map((candidate) => candidate.ref)).toEqual(["alpha/big", "beta/small"]);
+	});
+
+	it("is deterministic across repeated calls", () => {
+		const candidates = collectCandidates(
+			fakeRegistry({
+				models: [fakeModel("openai", "gpt-5"), fakeModel("openrouter", "openai/gpt-5")],
+			}).registry,
+		);
+		const first = filterCandidates(candidates, "gpt-5").map((candidate) => candidate.ref);
+		const second = filterCandidates(candidates, "gpt-5").map((candidate) => candidate.ref);
+		expect(second).toEqual(first);
+	});
+});
+
+describe("buildSelectOptions", () => {
+	it("keeps two candidates with identical labels selectable", () => {
+		const first = fakeModel("provider", "model", { api: "api-one" });
+		const second = fakeModel("provider", "model", { api: "api-two" });
+		const candidates = collectCandidates(fakeRegistry({ models: [first, second] }).registry);
+		expect(candidateLabel(candidates[0]!)).toBe(candidateLabel(candidates[1]!));
+
+		const options = buildSelectOptions(candidates);
+		expect(options).toHaveLength(2);
+		expect(options[0]!.label).not.toBe(options[1]!.label);
+		expect(options[0]!.candidate).toBe(candidates[0]);
+		expect(options[1]!.candidate).toBe(candidates[1]);
 	});
 });
 

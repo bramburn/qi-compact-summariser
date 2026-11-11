@@ -6,6 +6,7 @@ import type {
 	SessionBeforeCompactEvent,
 } from "@bramburn/qi-coding-agent";
 import type { Candidate } from "../src/candidates.ts";
+import { getModelSelectorSearchText } from "../src/search.ts";
 
 export interface FakeModel extends Model<Api> {
 	provider: string;
@@ -160,7 +161,7 @@ export function candidateOf(model: Model<Api>): Candidate {
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
 		reasoning: model.reasoning,
-		searchText: `${model.provider}/${model.id} ${model.name}`,
+		searchText: getModelSelectorSearchText({ id: model.id, provider: model.provider, name: model.name }),
 		detail: `ctx ${model.contextWindow}, out ${model.maxTokens}`,
 		ref: `${model.provider}/${model.id}`,
 	};
