@@ -18,11 +18,14 @@ import {
 	collectCandidates,
 	describeCandidate,
 	filterCandidates,
+	findCandidate,
 	formatTokens,
 	PICKER_VIEWPORT_ROWS,
 	summaryBudget,
+	toCandidate,
 } from "./candidates.ts";
 import { clearSelection, loadSelection, saveSelection } from "./config.ts";
+import { canUseHostModelPicker, openHostModelPicker } from "./host-picker.ts";
 import { ModelPickerComponent } from "./picker.ts";
 import { COMPACT_MODEL_ENV, findModel, refToString, type Selection } from "./resolve.ts";
 import type { SummariserSession } from "./session.ts";
@@ -131,22 +134,26 @@ function resolveCurrent(
 	return undefined;
 }
 
+/** Result of one picker attempt. */
+type PickOutcome<T> = { kind: "picked"; value: T } | { kind: "cancelled" } | { kind: "unavailable" };
+
 /**
- * Open the model picker. Strategy is chosen at build time from what the host UI
- * actually offers (see specs/adr/0003-picker-search-strategy.md):
+ * Open the model picker.
  *
- * A - host select supports a filter/search option; we pass per-option search text.
- * B - host exposes a custom-component slot; we render ModelPickerComponent.
- * C - neither; two-level provider -> model drill-down over plain `select`.
+ * B1 - qi's own `ModelSelectorComponent`, the same UI `/model` renders (default).
+ * B2 - this extension's searchable list, used only when the host cannot supply B1.
+ * C  - two-level provider -> model drill-down over plain `select`, the floor for hosts
+ *      with no custom-component slot.
  *
- * All three reach every candidate. C needs at most two selections; A and B need one
- * plus typing. Selection is always resolved by INDEX into the filtered array, never
- * by matching a rendered label, because labels are not unique.
+ * A typed query pre-fills B1's search box exactly like `/model <query>`, and narrows
+ * B2/C to the matching candidates. Selection is always resolved by identity or by index,
+ * never by matching a rendered label, because labels are not unique.
  */
 async function openPicker(
 	ctx: ExtensionCommandContext,
 	session: SummariserSession,
 	candidates: Candidate[],
+	initialQuery: string,
 ): Promise<void> {
 	if (candidates.length === 0) {
 		notify(ctx, "No models are available. Configure a provider first.", "warning");
@@ -162,28 +169,63 @@ async function openPicker(
 		return;
 	}
 
-	// STRATEGY B - the host exposes `ctx.ui.custom` in TUI mode (ADR-0003).
-	if (typeof ctx.ui.custom === "function") {
-		try {
-			const picked = await runModelPicker(ctx, candidates);
-			if (!picked) return;
-			await selectCandidate(ctx, session, picked);
+	// Synchronous gate: when the host cannot supply its own selector, fall through
+	// without yielding so the fallback picker still opens in the same tick.
+	if (canUseHostModelPicker(ctx)) {
+		const host = await pickWithHostSelector(ctx, initialQuery);
+		if (host.kind === "cancelled") return;
+		if (host.kind === "picked") {
+			await selectCandidate(ctx, session, candidateFor(candidates, host.value));
 			return;
-		} catch {
-			// A custom-component failure must not block selection; fall through to the
-			// plain-select drill-down, which needs only `ctx.ui.select`.
 		}
 	}
 
-	// STRATEGY C - guaranteed floor, always compiled and unit-tested.
+	const local = await pickWithSearchableList(ctx, candidates);
+	if (local.kind === "cancelled") return;
+	if (local.kind === "picked") {
+		await selectCandidate(ctx, session, local.value);
+		return;
+	}
+
 	await openDrillDownPicker(ctx, session, candidates);
 }
 
-/** Render the searchable picker through the host custom-component slot. */
-async function runModelPicker(ctx: ExtensionCommandContext, candidates: Candidate[]): Promise<Candidate | undefined> {
-	return ctx.ui.custom<Candidate | undefined>((_tui, _theme, _keybindings, done) => {
-		return new ModelPickerComponent({ all: candidates, done });
-	});
+/** qi's `/model` selector, reused verbatim. `unavailable` when the host cannot supply it. */
+async function pickWithHostSelector(
+	ctx: ExtensionCommandContext,
+	initialQuery: string,
+): Promise<PickOutcome<Model<Api>>> {
+	try {
+		const model = await openHostModelPicker(ctx, initialQuery);
+		return model ? { kind: "picked", value: model } : { kind: "cancelled" };
+	} catch {
+		return { kind: "unavailable" };
+	}
+}
+
+/** Extension-rendered searchable list; the fallback when the host selector is unreachable. */
+async function pickWithSearchableList(
+	ctx: ExtensionCommandContext,
+	candidates: Candidate[],
+): Promise<PickOutcome<Candidate>> {
+	if (typeof ctx.ui.custom !== "function") return { kind: "unavailable" };
+	try {
+		const picked = await ctx.ui.custom<Candidate | undefined>(
+			(_tui, _theme, _keybindings, done) => new ModelPickerComponent({ all: candidates, done }),
+		);
+		return picked ? { kind: "picked", value: picked } : { kind: "cancelled" };
+	} catch {
+		return { kind: "unavailable" };
+	}
+}
+
+/**
+ * Map a host-selected model back onto a candidate. The host selector lists available
+ * models, normally a subset of `candidates`; anything it returns that is not in the list
+ * is converted on the spot so the selection path stays identical.
+ */
+function candidateFor(candidates: Candidate[], model: Model<Api>): Candidate {
+	return findCandidate(candidates, model.provider, model.id) ?? toCandidate(model);
 }
 
 /**
@@ -409,7 +451,7 @@ export async function handleCompactModelCommand(
 		const candidates = refreshCandidates(ctx, session);
 
 		if (input.length === 0) {
-			await openPicker(ctx, session, candidates);
+			await openPicker(ctx, session, candidates, "");
 			return;
 		}
 
@@ -422,7 +464,7 @@ export async function handleCompactModelCommand(
 					await runStatus(ctx, session);
 					return;
 				case "list":
-					await openPicker(ctx, session, candidates);
+					await openPicker(ctx, session, candidates, "");
 					return;
 				case "clear":
 				case "reset": {
@@ -456,7 +498,7 @@ export async function handleCompactModelCommand(
 		}
 
 		if (matches.length <= MAX_INLINE_MATCHES_FOR_PICKER) {
-			await openPicker(ctx, session, matches);
+			await openPicker(ctx, session, matches, input);
 			return;
 		}
 
