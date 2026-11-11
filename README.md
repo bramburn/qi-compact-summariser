@@ -53,7 +53,7 @@ This extension adds, for releases where that setting is absent or awkward:
 | Capability | Built-in `compactionModel` | This extension |
 | --- | --- | --- |
 | Pick a summariser model | `/settings` submenu | `/compact-model` slash command |
-| Live filtering while typing | via the settings-driven picker | `/compact-model <query>` + tab completion |
+| Live filtering while typing | via the settings-driven picker | searchable picker + `/compact-model <query>` + tab completion |
 | Inspect the effective selection and source | no | `/compact-model status` |
 | Send one probe request | no | `/compact-model test` |
 | Non-interactive override | no | `QI_COMPACT_MODEL` env var |
@@ -81,6 +81,38 @@ budget - the number that decides whether a summary truncates).
 
 Selecting a model whose output budget does not exceed the session model's is
 allowed but warned about: it cannot fix a truncated summary.
+
+### Finding a model
+
+`/compact-model` opens a searchable picker. Type to filter; the list re-ranks
+on every keystroke and the highlight jumps to the first match. Enter selects,
+Escape cancels without changing the persisted selection. Backspace widens the
+query; clearing it restores the full list ordered by output budget.
+
+```
+> /compact-model
+ Compaction summariser model - 142 of 142 - query: (none) - type to filter, Esc to cancel
+ → anthropic/claude-opus-4-8 — ctx 200k, out 32k [anthropic-messages]
+   google/gemini-2.5-pro — ctx 1M, out 65k [google-generative-ai]
+   ...
+
+> openai/gpt-5
+ Compaction summariser model - 2 of 142 - query: openai/gpt-5 - type to filter, Esc to cancel
+ → openai/gpt-5 — ctx 400k, out 128k [openai-responses]
+   openrouter/openai/gpt-5 — ctx 400k, out 128k [openai-completions]
+```
+
+Search ranking mirrors qi's `/model` selector: the source of truth is
+`packages/coding-agent/src/modes/interactive/model-search.ts`, specifically
+`getModelSelectorSearchText`. A provider-prefixed query such as `openai/gpt-5`
+ranks the genuine model above proxy-provider ids such as
+`openrouter/openai/gpt-5`. A bare id still reaches a model whose id contains a
+slash.
+
+Without a TUI, or if the host does not expose the custom-component slot, the
+command falls back to a two-level provider-then-model picker over
+`ctx.ui.select`. It reaches every candidate in at most two selections and pages
+providers larger than one viewport.
 
 ### Resolution order
 

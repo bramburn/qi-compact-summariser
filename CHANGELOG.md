@@ -10,3 +10,15 @@
 - `/compact-model status`, `list`, `clear`, and `test` subcommands.
 - Extension-owned, versioned selection state at `<agentDir>/extensions/qi-compact-summariser/state.json`, written atomically and read totally.
 - Forwarding of `compaction.summaryMaxTokens` and `compaction.summaryThinking` so switching summariser model does not change the summariser budget or thinking level.
+- Searchable `/compact-model` picker rendered through `ctx.ui.custom`: live filtering as you type, highlight reset to the first match, Enter to select, Escape to cancel.
+- `src/search.ts` mirroring qi's `/model` selector search text (`getModelSelectorSearchText`), with `src/picker.ts` containing the searchable component.
+- Two-level provider-then-model drill-down fallback over `ctx.ui.select`, with paging for providers larger than one viewport.
+
+### Fixed
+
+- Picker selection is resolved by index instead of by rendered label, so two candidates with identical labels are both selectable.
+- Candidate ranking now matches qi's `/model` selector, so provider-prefixed queries such as `openai/gpt-5` outrank proxy-provider ids such as `openrouter/openai/gpt-5`.
+
+### Changed
+
+- `filterCandidates` now builds its search text with `getModelSelectorSearchText` semantics instead of a bare `provider/id name` string.
