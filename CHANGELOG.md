@@ -17,6 +17,7 @@
 ### Fixed
 
 - Picker selection is resolved by index instead of by rendered label, so two candidates with identical labels are both selectable.
+- The command falls back to the two-level drill-down when the custom picker cannot be created or throws, instead of failing with an error.
 - Candidate ranking now matches qi's `/model` selector, so provider-prefixed queries such as `openai/gpt-5` outrank proxy-provider ids such as `openrouter/openai/gpt-5`.
 
 ### Changed

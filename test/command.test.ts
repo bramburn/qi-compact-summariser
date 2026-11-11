@@ -249,6 +249,19 @@ describe("/compact-model picker", () => {
 		expect(context.notifications[0]?.message).toContain("model(s) available");
 	});
 
+	it("falls back to the drill-down when the custom component fails", async () => {
+		const { context, session } = setup();
+		(context.ctx.ui as unknown as { custom: unknown }).custom = async () => {
+			throw new Error("custom unavailable");
+		};
+		const group = session.candidates.filter((candidate) => candidate.provider === "cheap-provider");
+		context.select([providerLabelFor(session.candidates, "cheap-provider"), buildSelectOptions(group)[0]!.label]);
+
+		await handleCompactModelCommand("", context.ctx as ExtensionCommandContext, session);
+
+		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
+	});
+
 	it("passes a typed query's ranked matches to the picker", async () => {
 		const { context, session } = setup();
 		const driver = installPickerDriver(context);

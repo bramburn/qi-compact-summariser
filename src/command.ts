@@ -164,10 +164,15 @@ async function openPicker(
 
 	// STRATEGY B - the host exposes `ctx.ui.custom` in TUI mode (ADR-0003).
 	if (typeof ctx.ui.custom === "function") {
-		const picked = await runModelPicker(ctx, candidates);
-		if (!picked) return;
-		await selectCandidate(ctx, session, picked);
-		return;
+		try {
+			const picked = await runModelPicker(ctx, candidates);
+			if (!picked) return;
+			await selectCandidate(ctx, session, picked);
+			return;
+		} catch {
+			// A custom-component failure must not block selection; fall through to the
+			// plain-select drill-down, which needs only `ctx.ui.select`.
+		}
 	}
 
 	// STRATEGY C - guaranteed floor, always compiled and unit-tested.
