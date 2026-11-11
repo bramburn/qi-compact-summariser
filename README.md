@@ -53,7 +53,7 @@ This extension adds, for releases where that setting is absent or awkward:
 | Capability | Built-in `compactionModel` | This extension |
 | --- | --- | --- |
 | Pick a summariser model | `/settings` submenu | `/compact-model` slash command |
-| Live filtering while typing | via the settings-driven picker | searchable picker + `/compact-model <query>` + tab completion |
+| Live filtering while typing | via the settings-driven picker | qi's own selector + `/compact-model <query>` + tab completion |
 | Inspect the effective selection and source | no | `/compact-model status` |
 | Send one probe request | no | `/compact-model test` |
 | Non-interactive override | no | `QI_COMPACT_MODEL` env var |
@@ -66,7 +66,7 @@ path runs unchanged.
 ## Usage
 
 ```
-/compact-model                 open the picker (largest output budget first)
+/compact-model                 open qi's model selector
 /compact-model <query>         fuzzy match; a unique hit is selected directly
 /compact-model status          effective selection, its source, and the budget
 /compact-model list            browse candidates
@@ -76,43 +76,95 @@ path runs unchanged.
 
 Candidates come from qi's model registry, so built-in catalog models, entries
 added to `~/.qi/agent/models.json`, and models registered by other extensions
-are all selectable. Each entry shows `ctx` (context window) and `out` (output
-budget - the number that decides whether a summary truncates).
+are all selectable. The fallback pickers label each entry with `ctx` (context
+window) and `out` (output budget - the number that decides whether a summary
+truncates).
 
 Selecting a model whose output budget does not exceed the session model's is
 allowed but warned about: it cannot fix a truncated summary.
 
 ### Finding a model
 
-`/compact-model` opens a searchable picker. Type to filter; the list re-ranks
-on every keystroke and the highlight jumps to the first match. Enter selects,
-Escape cancels without changing the persisted selection. Backspace widens the
-query; clearing it restores the full list ordered by output budget.
+`/compact-model` opens qi's own model selector: the same `ModelSelectorComponent`
+that `/model`, the settings "New session model" submenu and the settings
+"Compaction model" submenu render. Same chrome, same ranking, same search box,
+and the same availability rule - it lists the models qi considers available.
 
 ```
 > /compact-model
- Compaction summariser model - 142 of 142 - query: (none) - type to filter, Esc to cancel
- → anthropic/claude-opus-4-8 — ctx 200k, out 32k [anthropic-messages]
-   google/gemini-2.5-pro — ctx 1M, out 65k [google-generative-ai]
-   ...
+--------------------------------------------------------------
+ Only showing models from configured providers. Use /login to add providers.
 
-> openai/gpt-5
- Compaction summariser model - 2 of 142 - query: openai/gpt-5 - type to filter, Esc to cancel
- → openai/gpt-5 — ctx 400k, out 128k [openai-responses]
-   openrouter/openai/gpt-5 — ctx 400k, out 128k [openai-completions]
+ > gpt
+
+ > gpt-5 [openai] |
+ Model Name: GPT-5
+--------------------------------------------------------------
 ```
 
-Search ranking mirrors qi's `/model` selector: the source of truth is
+Type to filter, arrow keys to move, Enter to select, Escape to cancel without
+changing the persisted selection. `/compact-model <query>` opens the same
+selector with the query already typed, exactly like `/model <query>`.
+
+The selector is opened with the host's `skipHeaderWrite` flag, so picking a
+summariser never rewrites the session model, and with an empty scoped-model
+list, so no session scoping is implied.
+
+Fallbacks, used only when the host cannot supply its selector:
+
+1. No model runtime reachable from `ctx.modelRegistry`: this extension's own
+   searchable list (`src/picker.ts`). It ranks with the same
+   `getModelSelectorSearchText` semantics and orders candidates by output budget.
+2. No custom-component slot, or a non-TUI mode: a two-level provider-then-model
+   drill-down over `ctx.ui.select`. It reaches every candidate in at most two
+   selections and pages providers larger than one viewport.
+
+Search ranking in the fallbacks and in tab completion mirrors qi's `/model`
+selector: the source of truth is
 `packages/coding-agent/src/modes/interactive/model-search.ts`, specifically
 `getModelSelectorSearchText`. A provider-prefixed query such as `openai/gpt-5`
 ranks the genuine model above proxy-provider ids such as
 `openrouter/openai/gpt-5`. A bare id still reaches a model whose id contains a
 slash.
 
-Without a TUI, or if the host does not expose the custom-component slot, the
-command falls back to a two-level provider-then-model picker over
-`ctx.ui.select`. It reaches every candidate in at most two selections and pages
-providers larger than one viewport.
+### A model you expect is not listed
+
+The selector lists what qi's registry holds, so a model qi excludes is invisible
+here too. The common cause is a provider catalog filter: qi only imports
+OpenRouter models whose `supported_parameters` include `tools`
+(`packages/ai/scripts/openrouter-model-filter.ts`), because a session model has
+to drive tools. Specialised models are dropped - `scaledown/summarize`
+advertises only `max_tokens`, which makes it a good summariser and an unusable
+coding model.
+
+Add such a model to `~/.qi/agent/models.json` and it becomes selectable
+everywhere, including here:
+
+```json
+{
+  "providers": {
+    "openrouter": {
+      "models": [
+        {
+          "id": "scaledown/summarize",
+          "name": "ScaleDown: Summarize",
+          "api": "openai-completions",
+          "baseUrl": "https://openrouter.ai/api/v1",
+          "contextWindow": 1000000,
+          "maxTokens": 4000,
+          "reasoning": false,
+          "input": ["text", "image"],
+          "cost": { "input": 0.04, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    }
+  }
+}
+```
+
+Built-in OpenRouter models are kept; custom ids are upserted alongside them.
+`maxTokens` is the output budget, so set it from the provider's real limit - it
+decides whether a summary truncates. Verify with `qi --list-models <query>`.
 
 ### Resolution order
 

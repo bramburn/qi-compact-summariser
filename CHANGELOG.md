@@ -1,6 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-11-11
+
+### Changed
+
+- `/compact-model` opens qi's own `ModelSelectorComponent` in the TUI - the same picker `/model` and the settings model submenus render - instead of an extension-drawn lookalike. Chrome, ranking, search semantics, availability filtering and key handling all come from the host.
+- The host selector is opened with `skipHeaderWrite` and an empty scoped-model list, so choosing a summariser never rewrites the session model or implies session scoping.
+- `/compact-model <query>` pre-fills the host selector's search box, matching `/model <query>`.
+- The extension's own searchable list is now the second fallback, used only when no model runtime is reachable from `ctx.modelRegistry`; the two-level drill-down remains the floor.
+
+### Added
+
+- `src/host-picker.ts`: resolves the host `ModelRuntime` behind the registry (public accessor first, then the field the registry already holds) and builds the host selector with injectable construction for tests.
+- Tests that drive the real host component: prefill, Enter selects, Escape cancels, session header untouched, and command-level routing with and without a runtime.
+- README section explaining why qi omits some provider models (the OpenRouter `tools` filter) and how to add one through `models.json`.
+
+## [0.2.0] - 2026-11-11
 
 ### Added
 
