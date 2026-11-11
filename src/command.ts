@@ -13,20 +13,29 @@
 import type { Api, AssistantMessage, Model } from "@bramburn/qi-ai";
 import type { ExtensionCommandContext, ExtensionContext } from "@bramburn/qi-coding-agent";
 import {
+	buildSelectOptions,
 	type Candidate,
 	collectCandidates,
 	describeCandidate,
 	filterCandidates,
 	formatTokens,
-	MAX_PICKER_OPTIONS,
+	PICKER_VIEWPORT_ROWS,
 	summaryBudget,
 } from "./candidates.ts";
 import { clearSelection, loadSelection, saveSelection } from "./config.ts";
+import { ModelPickerComponent } from "./picker.ts";
 import { COMPACT_MODEL_ENV, findModel, refToString, type Selection } from "./resolve.ts";
 import type { SummariserSession } from "./session.ts";
 
 const SUBCOMMANDS = ["status", "list", "clear", "reset", "test", "help"] as const;
 type Subcommand = (typeof SUBCOMMANDS)[number];
+
+/** Inline preview size for a query that matches more models than the picker shows at once. */
+const MAX_PREVIEW_LINES = 5;
+/** Argument-completion cap; separate from the picker so the two limits can diverge. */
+const MAX_COMPLETIONS = 300;
+/** A typed query up to one picker viewport opens the picker directly. */
+const MAX_INLINE_MATCHES_FOR_PICKER = PICKER_VIEWPORT_ROWS;
 
 function isSubcommand(value: string): value is Subcommand {
 	return (SUBCOMMANDS as readonly string[]).includes(value);
@@ -49,7 +58,7 @@ export function getArgumentCompletions(
 ): { value: string; label: string; description?: string }[] | null {
 	const query = prefix.trim();
 	if (query.length === 0) {
-		return session.candidates.slice(0, MAX_PICKER_OPTIONS).map((candidate) => ({
+		return session.candidates.slice(0, MAX_COMPLETIONS).map((candidate) => ({
 			value: candidate.ref,
 			label: candidate.ref,
 			description: candidate.detail,
@@ -65,7 +74,9 @@ export function getArgumentCompletions(
 		if (commands.length > 0) return commands;
 	}
 
-	const matches = filterCandidates(session.candidates, query).slice(0, MAX_PICKER_OPTIONS);
+	// Completions and the picker both route through `filterCandidates`, so they
+	// rank identically. test/command.test.ts pins this invariant.
+	const matches = filterCandidates(session.candidates, query).slice(0, MAX_COMPLETIONS);
 	if (matches.length === 0) return null;
 	return matches.map((candidate) => ({
 		value: candidate.ref,
@@ -120,11 +131,28 @@ function resolveCurrent(
 	return undefined;
 }
 
+/**
+ * Open the model picker. Strategy is chosen at build time from what the host UI
+ * actually offers (see specs/adr/0003-picker-search-strategy.md):
+ *
+ * A - host select supports a filter/search option; we pass per-option search text.
+ * B - host exposes a custom-component slot; we render ModelPickerComponent.
+ * C - neither; two-level provider -> model drill-down over plain `select`.
+ *
+ * All three reach every candidate. C needs at most two selections; A and B need one
+ * plus typing. Selection is always resolved by INDEX into the filtered array, never
+ * by matching a rendered label, because labels are not unique.
+ */
 async function openPicker(
 	ctx: ExtensionCommandContext,
 	session: SummariserSession,
 	candidates: Candidate[],
 ): Promise<void> {
+	if (candidates.length === 0) {
+		notify(ctx, "No models are available. Configure a provider first.", "warning");
+		return;
+	}
+
 	if (!ctx.hasUI || ctx.mode !== "tui") {
 		notify(
 			ctx,
@@ -134,20 +162,99 @@ async function openPicker(
 		return;
 	}
 
-	const visible = candidates.slice(0, MAX_PICKER_OPTIONS);
-	const byOption = new Map<string, Candidate>();
-	const options: string[] = [];
-	for (const candidate of visible) {
-		const option = `${candidate.ref} — ${candidate.detail}`;
-		byOption.set(option, candidate);
-		options.push(option);
+	// STRATEGY B - the host exposes `ctx.ui.custom` in TUI mode (ADR-0003).
+	if (typeof ctx.ui.custom === "function") {
+		const picked = await runModelPicker(ctx, candidates);
+		if (!picked) return;
+		await selectCandidate(ctx, session, picked);
+		return;
 	}
 
-	const chosen = await ctx.ui.select(`Compaction summariser model (${visible.length})`, options);
-	if (!chosen) return;
-	const picked = byOption.get(chosen);
-	if (!picked) return;
-	await selectCandidate(ctx, session, picked);
+	// STRATEGY C - guaranteed floor, always compiled and unit-tested.
+	await openDrillDownPicker(ctx, session, candidates);
+}
+
+/** Render the searchable picker through the host custom-component slot. */
+async function runModelPicker(ctx: ExtensionCommandContext, candidates: Candidate[]): Promise<Candidate | undefined> {
+	return ctx.ui.custom<Candidate | undefined>((_tui, _theme, _keybindings, done) => {
+		return new ModelPickerComponent({ all: candidates, done });
+	});
+}
+
+/**
+ * Two-level drill-down: provider, then model. Needs only `ctx.ui.select`, so it
+ * works on every host version. Every candidate is reachable in at most two
+ * selections. The provider step reports how many models it holds and its largest
+ * output budget, because output budget is the number that decides whether a
+ * summary truncates.
+ */
+export async function openDrillDownPicker(
+	ctx: ExtensionCommandContext,
+	session: SummariserSession,
+	candidates: Candidate[],
+): Promise<void> {
+	const providers = [...new Set(candidates.map((candidate) => candidate.provider))].sort((a, b) => a.localeCompare(b));
+	const providerLabels = providers.map((provider) => {
+		const group = candidates.filter((candidate) => candidate.provider === provider);
+		const largest = group.reduce((max, candidate) => Math.max(max, candidate.maxTokens), 0);
+		return `${provider} — ${group.length} model(s), up to out ${formatTokens(largest)}`;
+	});
+
+	const chosenProviderLabel = await ctx.ui.select(
+		`Compaction summariser provider (${providers.length}) — or refine with /compact-model <query>`,
+		providerLabels,
+	);
+	if (chosenProviderLabel === undefined) return;
+	const providerIndex = providerLabels.indexOf(chosenProviderLabel);
+	const provider = providers[providerIndex];
+	if (provider === undefined) return;
+	const group = candidates.filter((candidate) => candidate.provider === provider);
+	await pickWithinGroup(ctx, session, group);
+}
+
+/**
+ * Pick inside one provider. Groups longer than PICKER_VIEWPORT_ROWS are paged
+ * rather than truncated, so a large catalog is still fully reachable.
+ */
+async function pickWithinGroup(
+	ctx: ExtensionCommandContext,
+	session: SummariserSession,
+	group: Candidate[],
+): Promise<void> {
+	if (group.length === 0) return;
+
+	const options = buildSelectOptions(group);
+	if (group.length <= PICKER_VIEWPORT_ROWS) {
+		const chosen = await ctx.ui.select(
+			`Compaction summariser model — ${group[0]!.provider} (${group.length})`,
+			options.map((option) => option.label),
+		);
+		if (chosen === undefined) return;
+		const picked = options.find((option) => option.label === chosen)?.candidate;
+		if (!picked) return;
+		await selectCandidate(ctx, session, picked);
+		return;
+	}
+
+	// Paged: page headers first, then the page's models.
+	const pageCount = Math.ceil(group.length / PICKER_VIEWPORT_ROWS);
+	const pageLabels = Array.from({ length: pageCount }, (_, index) => {
+		const start = index * PICKER_VIEWPORT_ROWS;
+		const slice = group.slice(start, start + PICKER_VIEWPORT_ROWS);
+		const range = `${formatTokens(slice[slice.length - 1]!.maxTokens)}–${formatTokens(slice[0]!.maxTokens)}`;
+		return `Page ${index + 1}/${pageCount} — out ${range}`;
+	});
+
+	const chosenPage = await ctx.ui.select(
+		`Compaction summariser model — ${group[0]!.provider} (${group.length}, ${pageCount} pages)`,
+		pageLabels,
+	);
+	if (chosenPage === undefined) return;
+	const pageIndex = pageLabels.indexOf(chosenPage);
+	if (pageIndex < 0) return;
+	const start = pageIndex * PICKER_VIEWPORT_ROWS;
+	const slice = group.slice(start, start + PICKER_VIEWPORT_ROWS);
+	await pickWithinGroup(ctx, session, slice);
 }
 
 async function selectCandidate(ctx: ExtensionContext, session: SummariserSession, candidate: Candidate): Promise<void> {
@@ -343,7 +450,7 @@ export async function handleCompactModelCommand(
 			return;
 		}
 
-		if (matches.length <= 8) {
+		if (matches.length <= MAX_INLINE_MATCHES_FOR_PICKER) {
 			await openPicker(ctx, session, matches);
 			return;
 		}
@@ -352,8 +459,8 @@ export async function handleCompactModelCommand(
 			ctx,
 			[
 				`${matches.length} models match "${input}":`,
-				...matches.slice(0, 5).map((candidate) => describeCandidate(candidate)),
-				`Refine the query or run /compact-model to browse all ${candidates.length}.`,
+				...matches.slice(0, MAX_PREVIEW_LINES).map((candidate) => describeCandidate(candidate)),
+				`Refine the query, or run /compact-model to browse all ${candidates.length} with search.`,
 			].join("\n"),
 			"info",
 		);
