@@ -1,6 +1,6 @@
 # ADR 0003: Picker search strategy
 
-Status: accepted
+Status: accepted; amended by ADR-0004, which reuses the host selector
 
 ## Context
 
