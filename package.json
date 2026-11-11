@@ -1,0 +1,54 @@
+{
+	"name": "@bramburn/qi-compact-summariser",
+	"version": "0.1.0",
+	"description": "qi extension that summarises compaction context with a model of your choosing",
+	"type": "module",
+	"license": "MIT",
+	"private": false,
+	"publishConfig": {
+		"access": "public"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/bramburn/qi-compact-summariser.git"
+	},
+	"bugs": {
+		"url": "https://github.com/bramburn/qi-compact-summariser/issues"
+	},
+	"homepage": "https://github.com/bramburn/qi-compact-summariser#readme",
+	"keywords": [
+		"qi",
+		"qi-extension",
+		"compaction",
+		"summariser"
+	],
+	"qi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"files": [
+		"index.ts",
+		"src",
+		"README.md",
+		"LICENSE"
+	],
+	"scripts": {
+		"test": "bun node_modules/vitest/dist/cli.js --run",
+		"typecheck": "tsc --noEmit",
+		"check": "biome check --write --error-on-warnings . && tsc --noEmit"
+	},
+	"engines": {
+		"node": ">=22.19.0",
+		"bun": ">=1.3.14"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.3.5",
+		"@bramburn/qi-ai": "0.85.2",
+		"@bramburn/qi-coding-agent": "0.85.2",
+		"@bramburn/qi-tui": "0.85.2",
+		"@types/node": "22.19.19",
+		"typescript": "5.9.3",
+		"vitest": "4.1.9"
+	}
+}

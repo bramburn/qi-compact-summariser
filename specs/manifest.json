@@ -1,0 +1,35 @@
+{
+	"version": 1,
+	"domain": "summariser-model",
+	"entries": [
+		{
+			"id": "R-SUMMODEL",
+			"type": "requirements",
+			"path": "specs/00-requirements/features/summariser-model-requirements.md",
+			"title": "Requirements: summariser model selection",
+			"status": "accepted"
+		},
+		{
+			"id": "ADR-0001",
+			"type": "adr",
+			"path": "specs/adr/0001-standalone-installable-extension.md",
+			"title": "Ship summariser model selection as a standalone installable extension",
+			"status": "accepted"
+		},
+		{
+			"id": "ADR-0002",
+			"type": "adr",
+			"path": "specs/adr/0002-distribution-channel.md",
+			"title": "Distribution channel",
+			"status": "accepted"
+		},
+		{
+			"id": "IMPL-V1",
+			"type": "impl",
+			"path": "specs/impl/v1-phase.md",
+			"title": "Implementation plan: v1",
+			"status": "accepted",
+			"depends_on": ["R-SUMMODEL", "ADR-0001", "ADR-0002"]
+		}
+	]
+}
