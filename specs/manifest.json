@@ -38,6 +38,13 @@
 			"status": "accepted"
 		},
 		{
+			"id": "ADR-0005",
+			"type": "adr",
+			"path": "specs/adr/0005-reconcile-compaction-model-arguments.md",
+			"title": "Reconcile qi's compactionModel with the extension selection",
+			"status": "accepted"
+		},
+		{
 			"id": "IMPL-V1",
 			"type": "impl",
 			"path": "specs/impl/v1-phase.md",
@@ -48,7 +55,8 @@
 				"ADR-0001",
 				"ADR-0002",
 				"ADR-0003",
-				"ADR-0004"
+				"ADR-0004",
+				"ADR-0005"
 			]
 		}
 	]

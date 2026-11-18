@@ -59,19 +59,30 @@ This extension adds, for releases where that setting is absent or awkward:
 | Non-interactive override | no | `QI_COMPACT_MODEL` env var |
 | Where the selection is stored | qi `settings.json` | extension-owned state file |
 
-Both can be present at once. This extension only intercepts summarisation when
-it has a selection of its own; otherwise it returns immediately and the host
-path runs unchanged.
+Both can be present at once. The extension reconciles them instead of silently
+overriding qi:
+
+| Extension selection | qi `compactionModel` | What summarises |
+| --- | --- | --- |
+| set | absent | the extension selection |
+| set | same model | qi - the extension abstains, preserving `replayPrefix` |
+| set | different model | the extension selection, with one advisory per session |
+| absent | set | qi's `compactionModel` |
+| absent | absent | the session model |
+
+Set one argument, not two. If you already use qi's setting, run
+`/compact-model host` to clear this extension's selection and defer to it.
 
 ## Usage
 
 ```
 /compact-model                 open qi's model selector
 /compact-model <query>         fuzzy match; a unique hit is selected directly
-/compact-model status          effective selection, its source, and the budget
+/compact-model status both arguments, their sources, and the effective model
 /compact-model list            browse candidates
-/compact-model clear           fall back to the session model
-/compact-model test            one tiny request through the selected model
+/compact-model host defer to qi's built-in compaction model
+/compact-model clear drop the extension selection
+/compact-model test one tiny request through the effective model
 ```
 
 Candidates come from qi's model registry, so built-in catalog models, entries
@@ -171,9 +182,12 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
 1. The selection made by `/compact-model` in this session.
 2. `QI_COMPACT_MODEL=<provider>/<modelId>` (or a bare `<modelId>`).
 3. The persisted selection in
-   `<agentDir>/extensions/qi-compact-summariser/state.json`.
-4. Nothing - compaction uses the session model, exactly as if the extension
-   were not installed.
+ `<agentDir>/extensions/qi-compact-summariser/state.json`.
+4. qi's built-in `compactionModel` setting when the extension has no selection.
+ If the extension selection equals it, the extension abstains so qi performs
+ compaction with its own path.
+5. Nothing - compaction uses the session model, exactly as if the extension
+ were not installed.
 
 `<agentDir>` is qi's agent directory: `~/.qi/agent` by default, or
 `$QI_CODING_AGENT_DIR` when set.
@@ -205,14 +219,15 @@ does not silently change the budget:
 - `compaction.summaryMaxTokens` (default `16384`)
 - `compaction.summaryThinking` (default `"off"`)
 
-These are read from `<agentDir>/settings.json` and `<cwd>/.qi/settings.json`
-(project overrides global), because qi does not expose its settings manager to
-extensions. Only these two fields are read.
+These two fields are read from `<agentDir>/settings.json` and
+`<cwd>/.qi/settings.json` (project overrides global). qi's `compactionModel` is
+read separately through the exported `SettingsManager`, so the extension sees
+the same merged value the host uses.
 
 **Known limitation:** `replayPrefix` (the DeepSeek-harness prefix-replay
-optimisation) is not reachable from an extension and is passed as `false`. If
-you rely on `deepseekHarness.replayPrefixSummarisation`, prefer the built-in
-`compactionModel` setting.
+optimisation) is not reachable from an extension and is passed as `false` when
+the extension performs compaction. It is preserved when the two arguments agree
+or you run `/compact-model host`, because then the host handles compaction.
 
 ## Choosing a summariser model
 

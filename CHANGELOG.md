@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0] - 2026-11-18
+
+### Changed
+
+- An extension selection that equals qi's built-in `compactionModel` now abstains instead of calling `compact()`, preserving host-only behaviour including `replayPrefix`.
+- `/compact-model host` clears both the in-session and persisted selection and reports what qi will use.
+- `/compact-model status` reports the extension selection, qi's setting, and the effective winner.
+- `/compact-model test` probes the effective model and names which argument supplied it.
+
+### Added
+
+- `src/effective.ts`: one decision point that reconciles the extension selection with qi's `compactionModel` and abstains on equality.
+- `src/host-setting.ts`: the single adapter for qi's `{ provider, modelId }` setting, read through the exported `SettingsManager`.
+- ADR-0005 and requirements R-SUMMODEL-016, R-SUMMODEL-017, and R-SUMMODEL-018.
+
+### Fixed
+
+- A stale extension selection no longer silently overrides a model chosen in qi's own settings; a genuine override emits one advisory per session.
+- Repeated automatic compactions no longer repeat the override advisory.
+
 ## [0.3.0] - 2026-11-11
 
 ### Changed
