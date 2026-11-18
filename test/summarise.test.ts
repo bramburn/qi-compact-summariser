@@ -5,11 +5,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const agentDir = mkdtempSync(join(tmpdir(), "qi-compact-summariser-hook-"));
 const cwd = mkdtempSync(join(tmpdir(), "qi-compact-summariser-cwd-"));
+let hostCompactionModel: { provider: string; modelId: string } | undefined;
 
 vi.mock("@bramburn/qi-coding-agent", () => ({
 	compact: vi.fn(),
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
+	SettingsManager: {
+		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+	},
 }));
 
 const { compact } = await import("@bramburn/qi-coding-agent");
@@ -42,6 +46,7 @@ function writeProjectSettings(compaction: Record<string, unknown>): void {
 
 beforeEach(async () => {
 	compactMock.mockReset();
+	hostCompactionModel = undefined;
 	await clearSelection();
 	delete process.env.QI_COMPACT_MODEL;
 	writeProjectSettings({});
@@ -214,6 +219,58 @@ describe("handleSessionBeforeCompact", () => {
 
 		expect(result).toBeUndefined();
 		expect(context.notifications).toEqual([]);
+	});
+
+	it("abstains when the configured model equals qi's compaction model", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
+		const { context } = setup();
+
+		const result = await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, createSummariserSession());
+
+		expect(result).toBeUndefined();
+		expect(compactMock).not.toHaveBeenCalled();
+		expect(context.notifications).toEqual([]);
+	});
+
+	it("overrides qi's compaction model with one advisory per session", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+		const { context } = setup();
+		compactMock.mockResolvedValue(fakeCompactionResult());
+		const session = createSummariserSession();
+
+		await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session);
+		await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session);
+
+		expect(compactMock).toHaveBeenCalledTimes(2);
+		expect(compactMock.mock.calls[0]![1]).toBe(summariserModel);
+		expect(context.notifications).toHaveLength(1);
+		expect(context.notifications[0]?.message).toContain("openai/gpt-5");
+		expect(context.notifications[0]?.message).toContain("/compact-model host");
+	});
+
+	it("leaves compaction to qi when only qi's compaction model is set", async () => {
+		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+		const { context } = setup();
+
+		const result = await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, createSummariserSession());
+
+		expect(result).toBeUndefined();
+		expect(compactMock).not.toHaveBeenCalled();
+		expect(context.notifications).toEqual([]);
+	});
+
+	it("still overrides qi when the selected model is the session model", async () => {
+		await saveSelection(sessionModel.provider, sessionModel.id);
+		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+		const { context } = setup();
+		compactMock.mockResolvedValue(fakeCompactionResult());
+
+		await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, createSummariserSession());
+
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(compactMock.mock.calls[0]![1]).toBe(sessionModel);
 	});
 
 	it("forwards the host CompactionResult unchanged", async () => {
