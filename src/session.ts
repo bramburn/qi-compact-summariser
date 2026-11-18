@@ -20,6 +20,8 @@ export interface SummariserSession {
 	warnedRefs: Set<string>;
 	/** State-file problems already reported. */
 	reportedProblem?: string;
+	/** Override advisory already shown in this session. */
+	warnedOverride?: boolean;
 }
 
 export function createSummariserSession(): SummariserSession {

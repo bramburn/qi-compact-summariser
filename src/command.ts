@@ -25,12 +25,14 @@ import {
 	toCandidate,
 } from "./candidates.ts";
 import { clearSelection, loadSelection, saveSelection } from "./config.ts";
+import { resolveExtensionSelection, sameModel } from "./effective.ts";
 import { canUseHostModelPicker, openHostModelPicker } from "./host-picker.ts";
+import { readHostCompactionModel } from "./host-setting.ts";
 import { ModelPickerComponent } from "./picker.ts";
-import { COMPACT_MODEL_ENV, findModel, refToString, type Selection } from "./resolve.ts";
+import { COMPACT_MODEL_ENV, parseModelRef, refToString } from "./resolve.ts";
 import type { SummariserSession } from "./session.ts";
 
-const SUBCOMMANDS = ["status", "list", "clear", "reset", "test", "help"] as const;
+const SUBCOMMANDS = ["status", "list", "host", "clear", "reset", "test", "help"] as const;
 type Subcommand = (typeof SUBCOMMANDS)[number];
 
 /** Inline preview size for a query that matches more models than the picker shows at once. */
@@ -49,7 +51,8 @@ export function usage(): string {
 		"/compact-model [query]   pick the model that summarises compaction context",
 		"/compact-model status    show the effective selection and its source",
 		"/compact-model list      browse candidates",
-		"/compact-model clear     fall back to the session model",
+		"/compact-model host defer to qi's built-in compaction model",
+		"/compact-model clear drop the extension selection",
 		"/compact-model test      send one tiny request through the selected model",
 	].join("\n");
 }
@@ -102,36 +105,18 @@ function resolveCurrent(
 	ctx: ExtensionContext,
 	session: SummariserSession,
 	state: { provider: string | null; modelId: string | null },
-): { model: Model<Api>; selection: Selection } | undefined {
-	const attempts = [];
-	if (session.selection) {
-		attempts.push({ source: "session" as const, raw: refToString(session.selection), ...session.selection });
-	}
-	const env = process.env[COMPACT_MODEL_ENV]?.trim();
-	if (env) {
-		const separator = env.indexOf("/");
-		attempts.push(
-			separator > 0
-				? { source: "env" as const, raw: env, provider: env.slice(0, separator), modelId: env.slice(separator + 1) }
-				: { source: "env" as const, raw: env, modelId: env },
-		);
-	}
-	if (state.provider && state.modelId) {
-		attempts.push({
-			source: "state" as const,
-			raw: `${state.provider}/${state.modelId}`,
-			provider: state.provider,
-			modelId: state.modelId,
-		});
-	}
+):
+	| { model: Model<Api>; selection: { source: "session" | "env" | "state"; provider: string; modelId: string } }
+	| undefined {
+	return resolveExtensionSelection({ registry: ctx.modelRegistry, session, state });
+}
 
-	for (const attempt of attempts) {
-		const model = findModel(ctx.modelRegistry, attempt);
-		if (model) {
-			return { model, selection: { source: attempt.source, provider: model.provider, modelId: model.id } };
-		}
-	}
-	return undefined;
+/** Resolve qi's built-in ref through the same registry the extension uses. */
+function resolveHostModel(ctx: ExtensionContext, hostRef: string): Model<Api> | undefined {
+	const parsed = parseModelRef(hostRef);
+	if (!parsed) return undefined;
+	if (parsed.provider) return ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+	return ctx.modelRegistry.getAll().find((model) => model.id === parsed.modelId);
 }
 
 /** Result of one picker attempt. */
@@ -358,24 +343,41 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 	const loaded = await loadSelection();
 	if (loaded.problem) notify(ctx, loaded.problem, "warning");
 	const state = loaded.state;
+	const hostRef = readHostCompactionModel(ctx);
 	const resolved = resolveCurrent(ctx, session, state);
+	const lines: string[] = [];
+	let level: "info" | "warning" = "info";
 
-	if (!resolved) {
+	if (resolved) {
+		const { model, selection } = resolved;
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+		const authLabel = auth.ok ? "auth ok" : `no auth (${auth.error})`;
+		if (!auth.ok) level = "warning";
+		lines.push(`Summariser model: ${refToString(selection)} [${selection.source}] ${authLabel}`);
+	} else {
 		const configured =
 			state.provider && state.modelId ? ` (persisted ${state.provider}/${state.modelId} is unavailable)` : "";
-		notify(ctx, `Compaction summariser: none configured${configured}. Compaction uses the session model.`, "info");
-		return;
+		lines.push(`Summariser model: none configured${configured}`);
 	}
 
-	const { model, selection } = resolved;
-	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	const authLabel = auth.ok ? "auth ok" : `no auth (${auth.error})`;
-	const budget = summaryBudget(model, {});
-	notify(
-		ctx,
-		`Compaction summariser: ${refToString(selection)} [${selection.source}] — ctx ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, summary budget ${budget}, ${authLabel}, ${model.api}`,
-		auth.ok ? "info" : "warning",
-	);
+	lines.push(hostRef ? `qi compaction model: ${hostRef}` : "qi compaction model: none");
+
+	if (resolved && hostRef) {
+		const ref = refToString(resolved.selection);
+		lines.push(
+			sameModel(hostRef, resolved.selection)
+				? `Effective: ${ref} (same as qi; extension defers)`
+				: `Effective: ${ref} (extension overrides qi)`,
+		);
+	} else if (resolved) {
+		lines.push(`Effective: ${refToString(resolved.selection)} (extension selection)`);
+	} else if (hostRef) {
+		lines.push(`Effective: ${hostRef} (qi built-in)`);
+	} else {
+		lines.push("Effective: session model (qi built-in)");
+	}
+
+	notify(ctx, lines.join("\n"), level);
 }
 
 async function runTest(ctx: ExtensionCommandContext, session: SummariserSession): Promise<void> {
@@ -384,13 +386,29 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 		return;
 	}
 	const loaded = await loadSelection();
+	const hostRef = readHostCompactionModel(ctx);
 	const resolved = resolveCurrent(ctx, session, loaded.state);
-	if (!resolved) {
-		notify(ctx, "No summariser model selected. Run /compact-model first.", "warning");
+
+	const target = resolved
+		? { model: resolved.model, ref: refToString(resolved.selection), label: "extension selection" }
+		: hostRef
+			? { model: resolveHostModel(ctx, hostRef), ref: hostRef, label: "qi compaction model" }
+			: undefined;
+
+	if (!target) {
+		notify(
+			ctx,
+			"No summariser model selected. Run /compact-model first, or set compactionModel in qi's settings.",
+			"warning",
+		);
+		return;
+	}
+	if (!target.model) {
+		notify(ctx, `Effective summariser model ${target.ref} is not available in the registry.`, "warning");
 		return;
 	}
 
-	const { model } = resolved;
+	const { model, ref, label } = target;
 	const started = Date.now();
 	let response: AssistantMessage;
 	try {
@@ -415,7 +433,7 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 		);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		notify(ctx, `Summariser test failed for ${refToString(resolved.selection)}: ${message}`, "warning");
+		notify(ctx, `Summariser test failed for ${ref} (${label}): ${message}`, "warning");
 		return;
 	}
 
@@ -425,7 +443,7 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	if (response.stopReason === "error") {
 		notify(
 			ctx,
-			`Summariser test failed for ${refToString(resolved.selection)}: ${response.errorMessage ?? "unknown error"} (${elapsed}ms)`,
+			`Summariser test failed for ${ref} (${label}): ${response.errorMessage ?? "unknown error"} (${elapsed}ms)`,
 			"warning",
 		);
 		return;
@@ -433,12 +451,12 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	if (response.stopReason === "length") {
 		notify(
 			ctx,
-			`Summariser test: ${refToString(resolved.selection)} hit the token cap after ${elapsed}ms. Real summaries would truncate at this budget.`,
+			`Summariser test: ${ref} (${label}) hit the token cap after ${elapsed}ms. Real summaries would truncate at this budget.`,
 			"warning",
 		);
 		return;
 	}
-	notify(ctx, `Summariser test ok: ${refToString(resolved.selection)} responded in ${elapsed}ms (${tokens}).`, "info");
+	notify(ctx, `Summariser test ok: ${ref} (${label}) responded in ${elapsed}ms (${tokens}).`, "info");
 }
 
 export async function handleCompactModelCommand(
@@ -466,11 +484,31 @@ export async function handleCompactModelCommand(
 				case "list":
 					await openPicker(ctx, session, candidates, "");
 					return;
+				case "host": {
+					session.selection = undefined;
+					await clearSelection();
+					const hostRef = readHostCompactionModel(ctx);
+					notify(
+						ctx,
+						hostRef
+							? `Deferring to qi's compaction model: ${hostRef}`
+							: "No qi compaction model is set; qi will summarise with the session model.",
+						"info",
+					);
+					return;
+				}
 				case "clear":
 				case "reset": {
 					session.selection = undefined;
 					await clearSelection();
-					notify(ctx, "Compaction summariser cleared. Compaction uses the session model.", "info");
+					const hostRef = readHostCompactionModel(ctx);
+					notify(
+						ctx,
+						hostRef
+							? `Compaction summariser cleared. qi's compaction model (${hostRef}) will now be used.`
+							: "Compaction summariser cleared. Compaction uses the session model.",
+						"info",
+					);
 					return;
 				}
 				case "test":
