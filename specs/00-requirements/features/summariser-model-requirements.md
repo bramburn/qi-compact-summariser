@@ -81,19 +81,22 @@ Source: user report. Search semantics mirror
 
 Priority: must
 
-Statement: The effective summariser model resolves in this order: in-session
-selection, then `QI_COMPACT_MODEL`, then persisted state. `/compact-model status`
-reports the effective selection and which source produced it.
+Statement: The extension's own selection resolves in this order: in-session
+selection, then `QI_COMPACT_MODEL`, then persisted state. When no extension
+selection resolves, qi's built-in `compactionModel` setting is effective; with
+neither, compaction uses the session model. `/compact-model status` reports the
+extension selection, its source, qi's setting, and the effective winner.
 
 Acceptance criteria:
 
 - A session selection overrides both the environment variable and persisted
-  state.
+ state.
 - The environment variable overrides persisted state.
-- With no selection, `/compact-model status` says so and compaction uses the
-  session model.
+- With no extension selection, qi's `compactionModel` setting is effective.
+- With neither argument, `/compact-model status` says so and compaction uses the
+ session model.
 
-Source: design.
+Source: design; amended by ADR 0005.
 
 ## R-SUMMODEL-005: Persistence is extension-owned and total
 
@@ -276,3 +279,64 @@ Acceptance criteria:
  order.
 
 Source: user report - the custom picker did not look like qi's `/model`.
+
+
+## R-SUMMODEL-016: Reconcile the two compaction-model arguments
+
+Priority: must
+
+Statement: The extension resolves both its own selection and qi's built-in
+`compactionModel` setting before compacting. If the resolved extension
+selection equals qi's setting, the extension abstains so the host performs
+compaction unchanged. If they differ, the extension uses its selection and
+records that it overrides qi. If the extension has no resolvable selection, it
+abstains and qi's setting is effective.
+
+Acceptance criteria:
+
+- AC1: Equal arguments - including a provider-qualified extension selection and
+ a bare host model id - cause no `compact()` call and no notification.
+- AC2: Differing arguments call `compact()` once with the extension model.
+- AC3: With only qi's setting present, the hook returns `undefined` silently.
+- AC4: An unresolvable persisted ref does not override a present host setting;
+ the host setting is reported.
+- AC5: Only `src/host-setting.ts` interprets the host setting's object shape.
+
+Source: ADR 0005.
+
+## R-SUMMODEL-017: At most one override advisory per session
+
+Priority: must
+
+Statement: When the extension overrides a different qi `compactionModel`, it
+emits one advisory naming the effective model, the source, and
+`/compact-model host`. Repeated automatic compactions in the same session do not
+repeat the advisory.
+
+Acceptance criteria:
+
+- AC1: The first override emits exactly one notification.
+- AC2: A second `session_before_compact` in the same session emits none.
+- AC3: The advisory tells the user how to defer to qi.
+
+Source: ADR 0005.
+
+## R-SUMMODEL-018: Status reports both arguments and the winner
+
+Priority: must
+
+Statement: `/compact-model status` reports the extension selection and its
+source, qi's compaction model, and the effective winner. `/compact-model host`
+clears both selections and reports what qi will use. `/compact-model test`
+probes the effective model and names which argument supplied it.
+
+Acceptance criteria:
+
+- AC1: With both arguments present, `status` includes both refs and says whether
+ the extension overrides qi or defers to it.
+- AC2: With no extension selection and no host setting, `status` says
+ `session model (qi built-in)`.
+- AC3: `host` clears the persisted state and the in-session selection.
+- AC4: `test` resolves the host ref when it is the only effective argument.
+
+Source: ADR 0005.

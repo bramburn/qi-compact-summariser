@@ -19,6 +19,7 @@
 | W-13 | Two-level provider-then-model drill-down fallback over plain `ctx.ui.select`, with paging | W-05, W-11 | R-SUMMODEL-003 | `test/command.test.ts` |
 | W-14 | Tests and docs for picker search, ranking, drill-down, and paging | W-11, W-12, W-13 | R-SUMMODEL-003, R-SUMMODEL-014 | `bun run test`, `bun run check` |
 | W-15 | Host model selector reuse through `ctx.ui.custom`, with runtime resolution and ordered fallbacks | W-05, W-12, W-13 | R-SUMMODEL-015 | `test/host-picker.test.ts`, `test/command-host-picker.test.ts` |
+| W-16 | Reconcile qi's `compactionModel` with the extension selection (abstain on equality, advisory on override, `/compact-model host`) | W-15 | R-SUMMODEL-016, R-SUMMODEL-017, R-SUMMODEL-018 | `test/effective.test.ts`, `test/summarise.test.ts`, `test/command.test.ts` |
 
 ## Verification strategy
 
@@ -51,3 +52,6 @@ nothing else needs reverting.
   `ModelSelectorComponent` without a terminal.
 - Modifying qi's `ModelSelectorComponent` or `model-search.ts`; this repository
  mirrors the two pure search functions and never edits the host.
+- Reading or writing qi's `compactionModel` setting. ADR 0005 reads it through the
+  exported `SettingsManager` for reconciliation, but writing qi settings remains
+  forbidden.

@@ -5,11 +5,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const agentDir = mkdtempSync(join(tmpdir(), "qi-compact-summariser-cmd-"));
 const cwd = mkdtempSync(join(tmpdir(), "qi-compact-summariser-cmd-cwd-"));
+let hostCompactionModel: { provider: string; modelId: string } | undefined;
 
 vi.mock("@bramburn/qi-coding-agent", () => ({
 	compact: vi.fn(),
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
+	SettingsManager: {
+		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+	},
 }));
 
 const { clearSelection, loadSelection, saveSelection } = await import("../src/config.ts");
@@ -87,6 +91,7 @@ function providerLabelFor(candidates: Candidate[], provider: string): string {
 }
 
 beforeEach(async () => {
+	hostCompactionModel = undefined;
 	await clearSelection();
 	delete process.env.QI_COMPACT_MODEL;
 });
@@ -116,6 +121,11 @@ describe("/compact-model argument completions", () => {
 		const items = getArgumentCompletions("cheap-provider", session);
 		expect(items?.[0]?.description).toContain("out");
 	});
+
+	it("offers the host subcommand", () => {
+		const { session } = setup();
+		expect(getArgumentCompletions("ho", session)?.map((item) => item.value)).toEqual(["host"]);
+	});
 });
 
 describe("/compact-model status", () => {
@@ -142,6 +152,34 @@ describe("/compact-model status", () => {
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
 		expect(context.notifications[0]?.message).toContain("[env]");
 	});
+
+	it("reports both arguments and names the winner", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+		const { context, session } = setup();
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const message = context.notifications[0]?.message ?? "";
+		expect(message).toContain("cheap-provider/big-output");
+		expect(message).toContain("qi compaction model: openai/gpt-5");
+		expect(message).toContain("extension overrides qi");
+	});
+
+	it("reports agreement instead of an override", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
+		const { context, session } = setup();
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		expect(context.notifications[0]?.message).toContain("same as qi; extension defers");
+	});
+
+	it("reports qi's model when the extension has no selection", async () => {
+		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+		const { context, session } = setup();
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const message = context.notifications[0]?.message ?? "";
+		expect(message).toContain("none configured");
+		expect(message).toContain("Effective: openai/gpt-5 (qi built-in)");
+	});
 });
 
 describe("/compact-model clear", () => {
@@ -158,6 +196,31 @@ describe("/compact-model clear", () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("reset", context.ctx as ExtensionCommandContext, session);
 		expect((await loadSelection()).state.provider).toBeNull();
+	});
+});
+
+describe("/compact-model host", () => {
+	it("clears both selections and defers to qi's compaction model", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+		const { context, session } = setup();
+		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
+
+		await handleCompactModelCommand("host", context.ctx as ExtensionCommandContext, session);
+
+		expect(session.selection).toBeUndefined();
+		expect((await loadSelection()).state.provider).toBeNull();
+		expect(context.notifications[0]?.message).toContain("Deferring to qi's compaction model: openai/gpt-5");
+	});
+
+	it("says the session model is used when qi has no setting", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		const { context, session } = setup();
+		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
+
+		await handleCompactModelCommand("host", context.ctx as ExtensionCommandContext, session);
+
+		expect(context.notifications[0]?.message).toContain("No qi compaction model is set");
 	});
 });
 
@@ -375,6 +438,23 @@ describe("/compact-model test", () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
 		expect(context.notifications[0]?.message).toContain("No summariser model selected");
+	});
+
+	it("probes qi's compaction model when only that argument is set", async () => {
+		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
+		const { context, session } = setup();
+		const complete = vi.fn().mockResolvedValue({
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+			usage: { input: 1, output: 1 },
+		});
+		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
+
+		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
+
+		expect(complete).toHaveBeenCalledTimes(1);
+		expect(complete.mock.calls[0]![0]).toBe(summariserModel);
+		expect(context.notifications[0]?.message).toContain("qi compaction model");
 	});
 
 	it("reports a successful probe and does not persist anything", async () => {

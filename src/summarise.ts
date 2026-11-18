@@ -11,7 +11,7 @@
  * failure.
  */
 
-import type { Api, Model, ProviderHeaders } from "@bramburn/qi-ai";
+import type { ProviderHeaders } from "@bramburn/qi-ai";
 import {
 	type CompactionResult,
 	type ExtensionContext,
@@ -20,7 +20,8 @@ import {
 	type SessionBeforeCompactEvent,
 } from "@bramburn/qi-coding-agent";
 import { loadSelection } from "./config.ts";
-import { COMPACT_MODEL_ENV, findModel, refToString } from "./resolve.ts";
+import { planSummariser, type SummariserPlan } from "./effective.ts";
+import { readHostCompactionModel } from "./host-setting.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -52,67 +53,38 @@ function sanitizeHeaders(headers: ProviderHeaders | undefined): Record<string, s
 	return Object.keys(result).length > 0 ? result : undefined;
 }
 
-interface ResolvedSummariser {
-	model: Model<Api>;
-	source: string;
-	ref: string;
+function reportStateProblemOnce(session: SummariserSession, ctx: ExtensionContext, problem: string | undefined): void {
+	if (!problem || session.reportedProblem === problem) return;
+	session.reportedProblem = problem;
+	ctx.ui.notify(problem, "warning");
 }
 
-/**
- * Resolve the effective summariser model. Order: session override, then
- * `QI_COMPACT_MODEL`, then the persisted state file.
- */
-export async function resolveSummariserModel(
-	ctx: ExtensionContext,
+function warnUnavailableStateOnce(
 	session: SummariserSession,
-): Promise<ResolvedSummariser | undefined> {
-	const loaded = await loadSelection();
+	ctx: ExtensionContext,
+	state: { provider: string | null; modelId: string | null },
+): void {
+	if (!state.provider || !state.modelId) return;
+	const ref = `${state.provider}/${state.modelId}`;
+	if (session.warnedRefs.has(ref)) return;
+	session.warnedRefs.add(ref);
+	ctx.ui.notify(
+		`Compaction summariser ${ref} is no longer available. Compaction is using the session model. Re-pick with /compact-model.`,
+		"warning",
+	);
+}
 
-	if (session.selection) {
-		const model = findModel(ctx.modelRegistry, {
-			source: "session",
-			raw: refToString(session.selection),
-			...session.selection,
-		});
-		if (model) return { model, source: "session", ref: refToString(session.selection) };
-	}
-
-	const env = process.env[COMPACT_MODEL_ENV]?.trim();
-	if (env) {
-		const separator = env.indexOf("/");
-		const model =
-			separator > 0
-				? findModel(ctx.modelRegistry, {
-						source: "env",
-						raw: env,
-						provider: env.slice(0, separator),
-						modelId: env.slice(separator + 1),
-					})
-				: findModel(ctx.modelRegistry, { source: "env", raw: env, modelId: env });
-		if (model) return { model, source: "env", ref: `${model.provider}/${model.id}` };
-	}
-
-	if (loaded.state.provider && loaded.state.modelId) {
-		const ref = `${loaded.state.provider}/${loaded.state.modelId}`;
-		const model = findModel(ctx.modelRegistry, {
-			source: "state",
-			raw: ref,
-			provider: loaded.state.provider,
-			modelId: loaded.state.modelId,
-		});
-		if (model) return { model, source: "state", ref };
-		// Persisted but unavailable: warn once per session, then fall through so
-		// built-in compaction still runs.
-		if (!session.warnedRefs.has(ref)) {
-			session.warnedRefs.add(ref);
-			ctx.ui.notify(
-				`Compaction summariser ${ref} is no longer available. Compaction is using the session model. Re-pick with /compact-model.`,
-				"warning",
-			);
-		}
-	}
-
-	return undefined;
+function warnOverrideOnce(
+	session: SummariserSession,
+	ctx: ExtensionContext,
+	plan: Extract<SummariserPlan, { kind: "use" }>,
+): void {
+	if (session.warnedOverride) return;
+	session.warnedOverride = true;
+	ctx.ui.notify(
+		`Summarising with ${plan.provider}/${plan.modelId} (${plan.source}); qi's compaction model "${plan.hostRef}" is overridden. Run /compact-model host to defer to qi.`,
+		"info",
+	);
 }
 
 export async function handleSessionBeforeCompact(
@@ -123,9 +95,26 @@ export async function handleSessionBeforeCompact(
 ): Promise<CompactHookResult | undefined> {
 	if (event.signal.aborted) return undefined;
 
-	let resolved: ResolvedSummariser | undefined;
+	let plan: SummariserPlan;
 	try {
-		resolved = await resolveSummariserModel(ctx, session);
+		const loaded = await loadSelection();
+		reportStateProblemOnce(session, ctx, loaded.problem);
+		const hostRef = readHostCompactionModel(ctx);
+		plan = planSummariser({
+			registry: ctx.modelRegistry,
+			session,
+			state: loaded.state,
+			hostRef,
+		});
+
+		if (plan.kind === "abstain") {
+			// "matches-host" and "no-selection with a host setting" both mean qi's
+			// setting is the effective argument; stay silent and let the host act.
+			if (plan.reason === "no-selection" && !plan.hostRef) {
+				warnUnavailableStateOnce(session, ctx, loaded.state);
+			}
+			return undefined;
+		}
 	} catch (error) {
 		ctx.ui.notify(
 			`Compaction summariser selection failed: ${describeError(error)}. Using the session model.`,
@@ -133,15 +122,18 @@ export async function handleSessionBeforeCompact(
 		);
 		return undefined;
 	}
-	if (!resolved) return undefined;
 
-	const { model, ref } = resolved;
+	const { model, provider, modelId } = plan;
+	const ref = `${provider}/${modelId}`;
 
-	// Selecting the session model is a no-op; let the host do exactly what it
-	// would have done without this extension installed.
-	if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id) {
+	// With no host setting, selecting the session model is a no-op; let the host
+	// do exactly what it would have done without this extension installed. With a
+	// host setting, the extension selection still has to override it.
+	if (!plan.hostRef && ctx.model && ctx.model.provider === provider && ctx.model.id === modelId) {
 		return undefined;
 	}
+
+	if (plan.overridesHost) warnOverrideOnce(session, ctx, plan);
 
 	let auth: ResolvedAuth;
 	try {
