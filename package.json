@@ -36,7 +36,8 @@
 	"scripts": {
 		"test": "bun node_modules/vitest/dist/cli.js --run",
 		"typecheck": "tsc --noEmit",
-		"check": "biome check --write --error-on-warnings . && tsc --noEmit"
+		"check": "biome check --write --error-on-warnings . && tsc --noEmit",
+		"migrate-state": "bun scripts/migrate-state.ts"
 	},
 	"engines": {
 		"node": ">=22.19.0",
