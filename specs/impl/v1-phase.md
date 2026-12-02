@@ -23,6 +23,11 @@
 | W-17 | Single-flight guard primitives (`src/inflight.ts`) and per-session flight state | W-16 | R-SUMMODEL-019 | `test/inflight.test.ts` |
 | W-18 | Integrate the guard into the hook: coalesce same-preparation duplicates, serialise different preparations, one duplicate notice, transient-failure messaging | W-17 | R-SUMMODEL-019, R-SUMMODEL-020, R-SUMMODEL-021 | `test/summarise-concurrency.test.ts` |
 | W-19 | Docs for concurrent compaction behaviour and the abstain-path limitation | W-18 | R-SUMMODEL-019, R-SUMMODEL-020, R-SUMMODEL-021 | review |
+| W-20 | Runtime-agnostic storage primitives (`src/storage.ts`): total read, atomic temp+rename write; delete `src/bun.ts` | W-19 | ADR-0007 | `test/storage.test.ts` |
+| W-21 | v2 state schema, strict validation, corrupt-file quarantine, lazy v1 to v2 migration with `.v1.bak` backup | W-20 | ADR-0007 | `test/config.test.ts`, `test/config-migration.test.ts` |
+| W-22 | Write-through selection persistence and `session_start` hydration, with one persist-failure warning per session | W-21 | ADR-0007 | `test/session-hydration.test.ts`, `test/command-persist-failure.test.ts`, `test/command.test.ts` |
+| W-23 | `scripts/migrate-state.ts` and `bun run migrate-state`, merge-gated | W-21 | ADR-0007 | manual run against a temp fixture; real run only after merge |
+| W-24 | Docs: ADR-0007, README persistence section, CHANGELOG | W-20, W-21, W-22, W-23 | ADR-0007 | review |
 
 ## Verification strategy
 
@@ -39,8 +44,12 @@
 ## Rollback
 
 Remove the extension (`qi remove <source>`) and delete
-`<agentDir>/extensions/qi-compact-summariser/`. No qi settings are written, so
-nothing else needs reverting.
+`<agentDir>/extensions/qi-compact-summariser/`. That directory also holds
+`state.json.v1.bak` (the original v1 bytes kept by the lazy migration) and any
+`state.json.corrupt-*` quarantined documents, so deleting it removes those
+artifacts too. A `state.json` written as v2 is readable by this version only;
+the `.v1.bak` copy is what allows restoring the previous selection shape. No qi
+settings are written, so nothing else needs reverting.
 
 ## Out of scope
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- Durable cross-session selection: `session_start` hydrates the session cache from disk and every `/compact-model` change is written through before success is reported (ADR-0007).
+- v2 state schema (`{ version: 2, selection, updatedAt }`) with strict validation, corrupt-file quarantine (`state.json.corrupt-<timestamp>`), and a lazy v1 -> v2 migration that keeps a one-time `state.json.v1.bak` backup.
+- `bun run migrate-state` (merge-gated) to run the v1 -> v2 migration explicitly; safe to re-run and never creates a file when none exists.
+- `src/storage.ts`: runtime-agnostic `node:fs/promises` primitives with total reads and atomic temp-file+rename writes.
+
+### Changed
+
+- State persistence no longer requires Bun. It uses `node:fs/promises`, which Bun implements natively, so the extension persists identically under Bun and Node >= 22.19. `src/bun.ts` is deleted.
+
+### Fixed
+
+- A crash during a state write can no longer corrupt the file: the write now targets a sibling temp file and renames over the target.
+- A failed persistence write keeps the choice for the current session and warns once, instead of repeating the warning on every selection.
+
 ## [0.5.0] - 2026-12-02
 
 ### Fixed
