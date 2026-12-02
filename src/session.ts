@@ -8,6 +8,7 @@
 
 import type { ModelRegistry } from "@bramburn/qi-coding-agent";
 import type { Candidate } from "./candidates.ts";
+import type { CompactionFlight } from "./inflight.ts";
 import type { ModelRef } from "./resolve.ts";
 
 export interface SummariserSession {
@@ -22,6 +23,8 @@ export interface SummariserSession {
 	reportedProblem?: string;
 	/** Override advisory already shown in this session. */
 	warnedOverride?: boolean;
+	/** In-flight extension compaction, if any (R-SUMMODEL-019, ADR-0006). */
+	flight?: CompactionFlight;
 }
 
 export function createSummariserSession(): SummariserSession {
