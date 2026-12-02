@@ -211,6 +211,33 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
   as "no selection" rather than an error. Writes are atomic
   (temp file + rename).
 
+## Concurrent compaction
+
+A context-threshold compaction and a manual `/compact` can fire
+`session_before_compact` while the first summary is still running. Running both
+summarisation calls in parallel overloads the provider endpoint, which answers
+`error code: 504`, and both compactions fail.
+
+The extension now serialises its own compactions (R-SUMMODEL-019, ADR-0006):
+
+- A duplicate invocation for the same preparation awaits the running summary
+ and reuses it. `compact()` is called once.
+- An invocation for a different preparation waits for the running one to
+ settle, so two summary calls never run in parallel.
+- The first duplicate of a burst shows one info notice: "Compaction already in
+ progress - reusing the running summary instead of starting a second one."
+ Further duplicates stay silent.
+- A transient provider failure (HTTP 502/503/504, timeout, connection reset)
+ emits one warning that names the timeout, says qi's built-in compaction takes
+ over, and suggests `/compact-model test` or a faster model. The extension does
+ not retry: the host's fallback path still runs, as before.
+
+**Known limitation:** the guard only covers compactions this extension starts.
+When it abstains - no selection, or a selection equal to qi's `compactionModel` -
+the host owns compaction and the extension cannot observe or deduplicate
+host-side calls. Fixing that case needs a qi-core change, which ADR 0001
+forbids for this repository.
+
 ## Settings that are forwarded
 
 The hook forwards the user's existing summariser settings so changing the model

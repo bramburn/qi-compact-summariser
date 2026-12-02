@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Concurrent compactions no longer overload the provider. A threshold-triggered background compaction and a manual `/compact` used to start two parallel summarisation calls, which the endpoint answered with `error code: 504`; the extension now coalesces same-preparation duplicates and serialises different ones (R-SUMMODEL-019, ADR-0006).
+- Transient provider failures (502/503/504, timeouts, connection resets) produce one warning that names the timeout and the built-in fallback instead of a bare error cascade (R-SUMMODEL-021).
+
+### Added
+
+- `src/inflight.ts`: per-session single-flight guard primitives (`flightKey`, `isTransientProviderError`) and in-memory flight state on the summariser session.
+- One info notice per duplicate-request burst (R-SUMMODEL-020).
+- ADR-0006 and requirements R-SUMMODEL-019, R-SUMMODEL-020, and R-SUMMODEL-021.
+
 ## [0.4.0] - 2026-11-18
 
 ### Changed
