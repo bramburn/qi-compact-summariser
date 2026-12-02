@@ -187,7 +187,7 @@ describe("/compact-model clear", () => {
 		await saveSelection(summariserModel.provider, summariserModel.id);
 		const { context, session } = setup();
 		await handleCompactModelCommand("clear", context.ctx as ExtensionCommandContext, session);
-		expect((await loadSelection()).state.provider).toBeNull();
+		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
 		expect(context.notifications[0]?.message).toContain("session model");
 	});
 
@@ -195,7 +195,7 @@ describe("/compact-model clear", () => {
 		await saveSelection(summariserModel.provider, summariserModel.id);
 		const { context, session } = setup();
 		await handleCompactModelCommand("reset", context.ctx as ExtensionCommandContext, session);
-		expect((await loadSelection()).state.provider).toBeNull();
+		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
 	});
 });
 
@@ -209,7 +209,7 @@ describe("/compact-model host", () => {
 		await handleCompactModelCommand("host", context.ctx as ExtensionCommandContext, session);
 
 		expect(session.selection).toBeUndefined();
-		expect((await loadSelection()).state.provider).toBeNull();
+		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
 		expect(context.notifications[0]?.message).toContain("Deferring to qi's compaction model: openai/gpt-5");
 	});
 
@@ -229,14 +229,14 @@ describe("/compact-model <query>", () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("cheap-provider/big-output", context.ctx as ExtensionCommandContext, session);
 		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
-		expect((await loadSelection()).state.provider).toBe("cheap-provider");
+		expect((await loadSelection()).state.selection?.provider ?? null).toBe("cheap-provider");
 	});
 
 	it("refuses to select a model without auth", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("noauth-provider/big-output", context.ctx as ExtensionCommandContext, session);
 		expect(session.selection).toBeUndefined();
-		expect((await loadSelection()).state.provider).toBeNull();
+		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
 		expect(context.notifications[0]?.type).toBe("warning");
 		expect(context.notifications[0]?.message).toContain("No API key found");
 	});
@@ -249,7 +249,7 @@ describe("/compact-model <query>", () => {
 			context.ctx as ExtensionCommandContext,
 			session,
 		);
-		expect((await loadSelection()).state.provider).toBeNull();
+		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
 		expect(context.notifications[0]?.message).toContain("is the session model");
 	});
 
@@ -471,7 +471,7 @@ describe("/compact-model test", () => {
 
 		expect(complete).toHaveBeenCalledTimes(1);
 		expect(context.notifications[0]?.message).toContain("responded in");
-		expect((await loadSelection()).state.provider).toBe("cheap-provider");
+		expect((await loadSelection()).state.selection?.provider ?? null).toBe("cheap-provider");
 	});
 
 	it("reports a truncated probe as a warning", async () => {

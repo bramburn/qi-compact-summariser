@@ -24,7 +24,7 @@ import {
 	summaryBudget,
 	toCandidate,
 } from "./candidates.ts";
-import { clearSelection, loadSelection, saveSelection } from "./config.ts";
+import { clearSelection, loadSelection, saveSelection, stateFields } from "./config.ts";
 import { resolveExtensionSelection, sameModel } from "./effective.ts";
 import { canUseHostModelPicker, openHostModelPicker } from "./host-picker.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
@@ -342,7 +342,7 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 async function runStatus(ctx: ExtensionContext, session: SummariserSession): Promise<void> {
 	const loaded = await loadSelection();
 	if (loaded.problem) notify(ctx, loaded.problem, "warning");
-	const state = loaded.state;
+	const state = stateFields(loaded.state);
 	const hostRef = readHostCompactionModel(ctx);
 	const resolved = resolveCurrent(ctx, session, state);
 	const lines: string[] = [];
@@ -387,7 +387,7 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	}
 	const loaded = await loadSelection();
 	const hostRef = readHostCompactionModel(ctx);
-	const resolved = resolveCurrent(ctx, session, loaded.state);
+	const resolved = resolveCurrent(ctx, session, stateFields(loaded.state));
 
 	const target = resolved
 		? { model: resolved.model, ref: refToString(resolved.selection), label: "extension selection" }
