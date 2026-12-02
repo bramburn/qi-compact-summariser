@@ -340,3 +340,67 @@ Acceptance criteria:
 - AC4: `test` resolves the host ref when it is the only effective argument.
 
 Source: ADR 0005.
+
+## R-SUMMODEL-019: Single-flight compaction
+
+Priority: must
+
+Statement: At most one extension-initiated host `compact()` call is in flight per
+session. A concurrent hook invocation whose preparation matches the in-flight
+one awaits the same result and returns it; it never issues a second host call. A
+concurrent invocation with a different preparation waits for the current flight
+to settle before starting its own, so summarisation calls are serialised rather
+than run in parallel.
+
+Rationale: a context-threshold compaction and a manual `/compact` can both fire
+`session_before_compact` while the first summary is still running. Two large
+parallel summary requests overload the provider endpoint, which answers with
+`error code: 504`, and both compactions fail. Serialising the extension's own
+calls removes the duplicate load without retrying or reimplementing
+summarisation.
+
+Acceptance criteria:
+
+- Two concurrent invocations with the same preparation produce exactly one
+ `compact()` call and both receive the same result.
+- Invocations with different preparations call `compact()` strictly
+ sequentially, never concurrently.
+- A failed flight clears the in-flight state, so the next invocation starts a
+ fresh flight.
+- An aborted duplicate returns silently with no host call.
+
+Source: ADR 0006.
+
+## R-SUMMODEL-020: Duplicate-request feedback
+
+Priority: must
+
+Statement: The first coalesced duplicate of a running compaction emits exactly
+one info notification saying that compaction is already in progress and its
+result will be reused. Further duplicates while the same flight is active emit
+nothing. A later burst, after the flight has settled, notifies once again.
+
+Acceptance criteria:
+
+- Three concurrent duplicates of one flight produce one info notification.
+- A new burst after the flight settles produces another single notification.
+
+Source: ADR 0006.
+
+## R-SUMMODEL-021: Transient-failure messaging
+
+Priority: should
+
+Statement: When the host call fails with a transient provider error (HTTP
+502/503/504, timeout, connection reset), the single fallback warning names it as
+a provider timeout, states that qi's built-in compaction takes over, and
+suggests `/compact-model test` or a faster model. The return value stays
+`undefined`, exactly as in R-SUMMODEL-008.
+
+Acceptance criteria:
+
+- A `504` host failure emits one warning containing `504` and the built-in
+ fallback, and returns `undefined`.
+- Non-transient failures keep the existing generic warning wording.
+
+Source: ADR 0006.

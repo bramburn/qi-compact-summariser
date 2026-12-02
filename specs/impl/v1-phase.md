@@ -20,6 +20,9 @@
 | W-14 | Tests and docs for picker search, ranking, drill-down, and paging | W-11, W-12, W-13 | R-SUMMODEL-003, R-SUMMODEL-014 | `bun run test`, `bun run check` |
 | W-15 | Host model selector reuse through `ctx.ui.custom`, with runtime resolution and ordered fallbacks | W-05, W-12, W-13 | R-SUMMODEL-015 | `test/host-picker.test.ts`, `test/command-host-picker.test.ts` |
 | W-16 | Reconcile qi's `compactionModel` with the extension selection (abstain on equality, advisory on override, `/compact-model host`) | W-15 | R-SUMMODEL-016, R-SUMMODEL-017, R-SUMMODEL-018 | `test/effective.test.ts`, `test/summarise.test.ts`, `test/command.test.ts` |
+| W-17 | Single-flight guard primitives (`src/inflight.ts`) and per-session flight state | W-16 | R-SUMMODEL-019 | `test/inflight.test.ts` |
+| W-18 | Integrate the guard into the hook: coalesce same-preparation duplicates, serialise different preparations, one duplicate notice, transient-failure messaging | W-17 | R-SUMMODEL-019, R-SUMMODEL-020, R-SUMMODEL-021 | `test/summarise-concurrency.test.ts` |
+| W-19 | Docs for concurrent compaction behaviour and the abstain-path limitation | W-18 | R-SUMMODEL-019, R-SUMMODEL-020, R-SUMMODEL-021 | review |
 
 ## Verification strategy
 
