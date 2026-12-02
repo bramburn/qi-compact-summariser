@@ -19,7 +19,7 @@ import {
 	type ModelRegistry,
 	type SessionBeforeCompactEvent,
 } from "@bramburn/qi-coding-agent";
-import { loadSelection } from "./config.ts";
+import { loadSelection, stateFields } from "./config.ts";
 import { planSummariser, type SummariserPlan } from "./effective.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { type CompactionFlight, flightKey, isTransientProviderError } from "./inflight.ts";
@@ -101,10 +101,11 @@ export async function handleSessionBeforeCompact(
 		const loaded = await loadSelection();
 		reportStateProblemOnce(session, ctx, loaded.problem);
 		const hostRef = readHostCompactionModel(ctx);
+		const state = stateFields(loaded.state);
 		plan = planSummariser({
 			registry: ctx.modelRegistry,
 			session,
-			state: loaded.state,
+			state,
 			hostRef,
 		});
 
@@ -112,7 +113,7 @@ export async function handleSessionBeforeCompact(
 			// "matches-host" and "no-selection with a host setting" both mean qi's
 			// setting is the effective argument; stay silent and let the host act.
 			if (plan.reason === "no-selection" && !plan.hostRef) {
-				warnUnavailableStateOnce(session, ctx, loaded.state);
+				warnUnavailableStateOnce(session, ctx, state);
 			}
 			return undefined;
 		}

@@ -24,7 +24,7 @@ import {
 	summaryBudget,
 	toCandidate,
 } from "./candidates.ts";
-import { clearSelection, loadSelection, saveSelection } from "./config.ts";
+import { clearSelection, loadSelection, saveSelection, stateFields } from "./config.ts";
 import { resolveExtensionSelection, sameModel } from "./effective.ts";
 import { canUseHostModelPicker, openHostModelPicker } from "./host-picker.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
@@ -93,6 +93,13 @@ export function getArgumentCompletions(
 
 function notify(ctx: ExtensionContext, message: string, type?: "info" | "warning" | "error"): void {
 	ctx.ui.notify(message, type);
+}
+
+/** A persistence failure is reported once per session (ADR-0007). */
+function notifyPersistFailureOnce(ctx: ExtensionContext, session: SummariserSession, message: string): void {
+	if (session.warnedPersist) return;
+	session.warnedPersist = true;
+	notify(ctx, message, "warning");
 }
 
 function refreshCandidates(ctx: ExtensionContext, session: SummariserSession): Candidate[] {
@@ -323,7 +330,11 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 		await saveSelection(candidate.provider, candidate.modelId);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		notify(ctx, `Selected ${candidate.ref} for this session, but could not persist it: ${message}`, "warning");
+		notifyPersistFailureOnce(
+			ctx,
+			session,
+			`Selected ${candidate.ref} for this session, but could not persist it: ${message}. The choice applies to this session only.`,
+		);
 		return;
 	}
 
@@ -342,7 +353,7 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 async function runStatus(ctx: ExtensionContext, session: SummariserSession): Promise<void> {
 	const loaded = await loadSelection();
 	if (loaded.problem) notify(ctx, loaded.problem, "warning");
-	const state = loaded.state;
+	const state = stateFields(loaded.state);
 	const hostRef = readHostCompactionModel(ctx);
 	const resolved = resolveCurrent(ctx, session, state);
 	const lines: string[] = [];
@@ -387,7 +398,7 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	}
 	const loaded = await loadSelection();
 	const hostRef = readHostCompactionModel(ctx);
-	const resolved = resolveCurrent(ctx, session, loaded.state);
+	const resolved = resolveCurrent(ctx, session, stateFields(loaded.state));
 
 	const target = resolved
 		? { model: resolved.model, ref: refToString(resolved.selection), label: "extension selection" }
@@ -486,7 +497,13 @@ export async function handleCompactModelCommand(
 					return;
 				case "host": {
 					session.selection = undefined;
-					await clearSelection();
+					await clearSelection().catch((error: unknown) => {
+						notifyPersistFailureOnce(
+							ctx,
+							session,
+							`Could not clear the persisted selection: ${error instanceof Error ? error.message : String(error)}. It may return next session.`,
+						);
+					});
 					const hostRef = readHostCompactionModel(ctx);
 					notify(
 						ctx,
@@ -500,7 +517,13 @@ export async function handleCompactModelCommand(
 				case "clear":
 				case "reset": {
 					session.selection = undefined;
-					await clearSelection();
+					await clearSelection().catch((error: unknown) => {
+						notifyPersistFailureOnce(
+							ctx,
+							session,
+							`Could not clear the persisted selection: ${error instanceof Error ? error.message : String(error)}. It may return next session.`,
+						);
+					});
 					const hostRef = readHostCompactionModel(ctx);
 					notify(
 						ctx,

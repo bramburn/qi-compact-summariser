@@ -192,6 +192,35 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
 `<agentDir>` is qi's agent directory: `~/.qi/agent` by default, or
 `$QI_CODING_AGENT_DIR` when set.
 
+## Persisted state
+
+The selection survives process restarts in
+`<agentDir>/extensions/qi-compact-summariser/state.json`. The file is a
+versioned v2 document (`{ version: 2, selection, updatedAt }`) written and read
+with `node:fs/promises`, so persistence behaves identically under Bun and
+Node >= 22.19 (ADR-0007).
+
+- Writes are atomic: a sibling temp file is renamed over the target, so a crash
+ never leaves a half-written state file.
+- Reads are total: malformed JSON, an unknown version, or an invalid selection
+ is moved aside as `state.json.corrupt-<timestamp>` and treated as "no
+ selection". A broken file never blocks compaction.
+- A v1 file is upgraded lazily on load. The original bytes are kept once in
+ `state.json.v1.bak`; loading again never rewrites a v2 file.
+- `/compact-model` selections are written through before success is reported. If
+ the write fails, the choice still applies to the current session and the
+ warning says so.
+
+To run the v1 -> v2 migration explicitly after upgrading (safe to re-run):
+
+```bash
+bun run migrate-state
+```
+
+It reports `missing`, `already-v2`, `migrated`, or `quarantined`, and never
+creates a file when none exists. The script is not shipped in the npm package;
+lazy migration already covers normal use.
+
 ## Behaviour guarantees
 
 - **Delegates, never reimplements.** The hook calls qi's exported `compact()`
@@ -207,9 +236,9 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
 - **No selection, no effect.** With nothing configured the hook returns
   `undefined` before doing any I/O beyond reading the state file.
 - **No abandonware data.** State is extension-owned, versioned, and read
-  totally: a missing, unreadable, malformed, or unknown-version file is treated
-  as "no selection" rather than an error. Writes are atomic
-  (temp file + rename).
+ totally: a missing, unreadable, malformed, or unknown-version file is treated
+ as "no selection" rather than an error, and invalid documents are quarantined
+ as `state.json.corrupt-<timestamp>`. Writes are atomic (temp file + rename).
 
 ## Concurrent compaction
 
@@ -310,18 +339,23 @@ them at load time to the host's own copies, so nothing is duplicated into
 - qi with the `session_before_compact` hook, `getArgumentCompletions`, and the
   compaction helpers exported from `@bramburn/qi-coding-agent`. Verified against
   `@bramburn/qi-coding-agent@0.85.2`.
-- Bun. The extension uses Bun file APIs and has no Node fallback.
+- Bun or Node >= 22.19. State persistence uses `node:fs/promises`, which both
+ runtimes implement; qi itself runs on Bun.
 
 ## Development
 
 ```bash
 bun install
 bun run check     # biome + tsc
-bun run test      # vitest under Bun (the Bun global must be present)
+bun run test # vitest under Bun (host-importing suites need the qi packages)
 ```
 
-Tests run under Bun rather than Node because the extension uses `Bun.file` /
-`Bun.write`.
+Storage and migration do not depend on a host runtime, so they can also be run
+under plain Node:
+
+```bash
+node node_modules/vitest/dist/cli.js --run test/storage.test.ts test/config-migration.test.ts
+```
 
 ## Licence
 

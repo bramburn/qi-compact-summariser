@@ -1,6 +1,6 @@
 {
 	"name": "@bramburn/qi-compact-summariser",
-	"version": "0.5.0",
+	"version": "0.6.0",
 	"description": "qi extension that summarises compaction context with a model of your choosing",
 	"type": "module",
 	"license": "MIT",
@@ -36,7 +36,8 @@
 	"scripts": {
 		"test": "bun node_modules/vitest/dist/cli.js --run",
 		"typecheck": "tsc --noEmit",
-		"check": "biome check --write --error-on-warnings . && tsc --noEmit"
+		"check": "biome check --write --error-on-warnings . && tsc --noEmit",
+		"migrate-state": "bun scripts/migrate-state.ts"
 	},
 	"engines": {
 		"node": ">=22.19.0",
