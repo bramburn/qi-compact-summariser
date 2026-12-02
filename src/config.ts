@@ -5,10 +5,9 @@
  * installing or removing this extension never requires a settings migration.
  */
 
-import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@bramburn/qi-coding-agent";
-import { bunFile, bunWrite } from "./bun.ts";
+import { deleteFile, fileExists, readTextIfExists, writeTextAtomic } from "./storage.ts";
 
 export const STATE_VERSION = 1;
 
@@ -50,16 +49,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export async function loadSelection(): Promise<LoadedSelection> {
 	const path = getStatePath();
-	const file = bunFile(path);
-	if (!(await file.exists())) {
-		return { state: emptyState() };
-	}
 
-	let raw: string;
+	let raw: string | undefined;
 	try {
-		raw = await file.text();
+		raw = await readTextIfExists(path);
 	} catch (error) {
 		return { state: emptyState(), problem: `Could not read ${path}: ${describeError(error)}` };
+	}
+	if (raw === undefined) {
+		return { state: emptyState() };
 	}
 
 	let parsed: unknown;
@@ -92,11 +90,7 @@ export async function loadSelection(): Promise<LoadedSelection> {
 	return { state: { version: STATE_VERSION, provider, modelId, selectedAt } };
 }
 
-/**
- * Persist a selection atomically: write a sibling temp file, then rename over
- * the target. `node:fs` is used only for the rename, which Bun cannot do
- * atomically.
- */
+/** Persist a selection atomically through a sibling temp file and rename. */
 export async function saveSelection(provider: string, modelId: string): Promise<void> {
 	const path = getStatePath();
 	const state: SelectionState = {
@@ -105,14 +99,12 @@ export async function saveSelection(provider: string, modelId: string): Promise<
 		modelId,
 		selectedAt: new Date().toISOString(),
 	};
-	const temp = `${path}.${process.pid}.tmp`;
-	await bunWrite(temp, `${JSON.stringify(state, null, 2)}\n`);
-	renameSync(temp, path);
+	await writeTextAtomic(path, `${JSON.stringify(state, null, 2)}\n`);
 }
 
 export async function clearSelection(): Promise<void> {
-	const file = bunFile(getStatePath());
-	if (await file.exists()) {
-		await file.delete();
+	const path = getStatePath();
+	if (await fileExists(path)) {
+		await deleteFile(path);
 	}
 }

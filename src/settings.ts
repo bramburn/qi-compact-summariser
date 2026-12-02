@@ -17,7 +17,7 @@
 import { join } from "node:path";
 import type { ThinkingLevel } from "@bramburn/qi-ai";
 import { CONFIG_DIR_NAME, getAgentDir } from "@bramburn/qi-coding-agent";
-import { bunFile } from "./bun.ts";
+import { readTextIfExists } from "./storage.ts";
 
 export interface SummariserSettings {
 	summaryMaxTokens?: number;
@@ -31,10 +31,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 async function readJson(path: string): Promise<Record<string, unknown> | undefined> {
-	const file = bunFile(path);
 	try {
-		if (!(await file.exists())) return undefined;
-		const parsed: unknown = JSON.parse(await file.text());
+		const text = await readTextIfExists(path);
+		if (text === undefined) return undefined;
+		const parsed: unknown = JSON.parse(text);
 		return isRecord(parsed) ? parsed : undefined;
 	} catch {
 		return undefined;
