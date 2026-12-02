@@ -1,18 +1,21 @@
 /**
  * Per-session extension state.
  *
- * Held in memory for the lifetime of the extension factory call. Everything in
- * here is advisory: the persisted state file remains the source of truth across
- * sessions.
+ * Pure advisory cache: `selection` is hydrated from the persisted v2 state
+ * file on `session_start` and written through to disk on every change, so the
+ * choice survives process restarts and works under both Bun and Node
+ * (ADR-0007). Disk is always the source of truth; on write failure the
+ * in-memory value is kept for this session and the user is notified once.
  */
 
-import type { ModelRegistry } from "@bramburn/qi-coding-agent";
+import type { ExtensionContext, ModelRegistry } from "@bramburn/qi-coding-agent";
 import type { Candidate } from "./candidates.ts";
+import { loadSelection } from "./config.ts";
 import type { CompactionFlight } from "./inflight.ts";
 import type { ModelRef } from "./resolve.ts";
 
 export interface SummariserSession {
-	/** Selection made by `/compact-model` during this session. */
+	/** Effective selection for this session (hydrated from disk, then overridden by `/compact-model`). */
 	selection?: ModelRef;
 	/** Last registry snapshot, refreshed on `session_start`. */
 	candidates: Candidate[];
@@ -23,10 +26,53 @@ export interface SummariserSession {
 	reportedProblem?: string;
 	/** Override advisory already shown in this session. */
 	warnedOverride?: boolean;
+	/** Persist-failure warning already shown in this session (ADR-0007). */
+	warnedPersist?: boolean;
+	/** Migration notice already shown in this session (ADR-0007). */
+	reportedMigration?: boolean;
 	/** In-flight extension compaction, if any (R-SUMMODEL-019, ADR-0006). */
 	flight?: CompactionFlight;
 }
 
 export function createSummariserSession(): SummariserSession {
 	return { candidates: [], warnedRefs: new Set() };
+}
+
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Hydrate the session cache from the persisted state file.
+ *
+ * Never throws: a broken or unreadable state file is reported once and the
+ * session continues with no persisted selection. A v1 file is upgraded lazily
+ * by `loadSelection()` (ADR-0007).
+ */
+export async function hydrateSessionState(session: SummariserSession, ctx: ExtensionContext): Promise<void> {
+	let loaded: Awaited<ReturnType<typeof loadSelection>>;
+	try {
+		loaded = await loadSelection();
+	} catch (error) {
+		const problem = `Could not load the compaction summariser selection: ${describeError(error)}. Using the session model.`;
+		if (session.reportedProblem !== problem) {
+			session.reportedProblem = problem;
+			ctx.ui.notify(problem, "warning");
+		}
+		return;
+	}
+
+	if (loaded.problem && session.reportedProblem !== loaded.problem) {
+		session.reportedProblem = loaded.problem;
+		ctx.ui.notify(loaded.problem, "warning");
+	}
+
+	if (loaded.migratedFrom === 1 && !session.reportedMigration) {
+		session.reportedMigration = true;
+		ctx.ui.notify("Compaction summariser state upgraded to version 2 (ADR-0007).", "info");
+	}
+
+	if (loaded.state.selection) {
+		session.selection = loaded.state.selection;
+	}
 }

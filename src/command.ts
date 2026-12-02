@@ -95,6 +95,13 @@ function notify(ctx: ExtensionContext, message: string, type?: "info" | "warning
 	ctx.ui.notify(message, type);
 }
 
+/** A persistence failure is reported once per session (ADR-0007). */
+function notifyPersistFailureOnce(ctx: ExtensionContext, session: SummariserSession, message: string): void {
+	if (session.warnedPersist) return;
+	session.warnedPersist = true;
+	notify(ctx, message, "warning");
+}
+
 function refreshCandidates(ctx: ExtensionContext, session: SummariserSession): Candidate[] {
 	session.registry = ctx.modelRegistry;
 	session.candidates = collectCandidates(ctx.modelRegistry);
@@ -323,7 +330,11 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 		await saveSelection(candidate.provider, candidate.modelId);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		notify(ctx, `Selected ${candidate.ref} for this session, but could not persist it: ${message}`, "warning");
+		notifyPersistFailureOnce(
+			ctx,
+			session,
+			`Selected ${candidate.ref} for this session, but could not persist it: ${message}. The choice applies to this session only.`,
+		);
 		return;
 	}
 
@@ -486,7 +497,13 @@ export async function handleCompactModelCommand(
 					return;
 				case "host": {
 					session.selection = undefined;
-					await clearSelection();
+					await clearSelection().catch((error: unknown) => {
+						notifyPersistFailureOnce(
+							ctx,
+							session,
+							`Could not clear the persisted selection: ${error instanceof Error ? error.message : String(error)}. It may return next session.`,
+						);
+					});
 					const hostRef = readHostCompactionModel(ctx);
 					notify(
 						ctx,
@@ -500,7 +517,13 @@ export async function handleCompactModelCommand(
 				case "clear":
 				case "reset": {
 					session.selection = undefined;
-					await clearSelection();
+					await clearSelection().catch((error: unknown) => {
+						notifyPersistFailureOnce(
+							ctx,
+							session,
+							`Could not clear the persisted selection: ${error instanceof Error ? error.message : String(error)}. It may return next session.`,
+						);
+					});
 					const hostRef = readHostCompactionModel(ctx);
 					notify(
 						ctx,

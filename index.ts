@@ -6,24 +6,26 @@
  * model the user picked; only the summary call is redirected.
  *
  * Install:
- *   qi install https://github.com/bramburn/qi-compact-summariser
- *   qi install ./qi-compact-summariser
+ * qi install https://github.com/bramburn/qi-compact-summariser
+ * qi install ./qi-compact-summariser
  */
 
 import type { ExtensionAPI } from "@bramburn/qi-coding-agent";
 import { collectCandidates } from "./src/candidates.ts";
 import { getArgumentCompletions, handleCompactModelCommand } from "./src/command.ts";
-import { createSummariserSession } from "./src/session.ts";
+import { createSummariserSession, hydrateSessionState } from "./src/session.ts";
 import { handleSessionBeforeCompact } from "./src/summarise.ts";
 
 export default function qiCompactSummariser(qi: ExtensionAPI): void {
 	const session = createSummariserSession();
 
-	qi.on("session_start", (_event, ctx) => {
+	qi.on("session_start", async (_event, ctx) => {
 		// Cache the registry snapshot so argument completions, which receive no
 		// context, can list candidates.
 		session.registry = ctx.modelRegistry;
 		session.candidates = collectCandidates(ctx.modelRegistry);
+		// Disk is the source of truth across sessions (ADR-0007).
+		await hydrateSessionState(session, ctx);
 	});
 
 	qi.registerCommand("compact-model", {
