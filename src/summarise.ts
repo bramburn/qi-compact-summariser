@@ -22,6 +22,7 @@ import {
 import { loadSelection } from "./config.ts";
 import { planSummariser, type SummariserPlan } from "./effective.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
+import { type CompactionFlight, flightKey, isTransientProviderError } from "./inflight.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -155,9 +156,51 @@ export async function handleSessionBeforeCompact(
 
 	const settings: SummariserSettings = await loadSummariserSettings(ctx.cwd).catch(() => ({}));
 
-	let result: CompactionResult;
+	// --- single-flight guard (R-SUMMODEL-019/020, ADR-0006) ---
+	// Everything from here to the flight assignment is synchronous, so two
+	// concurrent invocations cannot both create a flight.
+	const key = flightKey(event.preparation);
+	for (;;) {
+		const active = session.flight;
+		if (!active) break;
+
+		if (active.key === key) {
+			// Duplicate of the running compaction: reuse its result, never issue a
+			// second summarisation call.
+			if (event.signal.aborted) return undefined;
+			if (!active.notifiedDuplicate) {
+				active.notifiedDuplicate = true;
+				ctx.ui.notify(
+					"Compaction already in progress — reusing the running summary instead of starting a second one.",
+					"info",
+				);
+			}
+			const shared = await active.promise;
+			if (event.signal.aborted) return undefined;
+			return shared ? { compaction: shared } : undefined;
+		}
+
+		// Different preparation: serialise behind the current flight so two
+		// summarisation calls never run in parallel.
+		await active.promise;
+		if (event.signal.aborted) return undefined;
+	}
+
+	// The flight promise always resolves, so coalesced waiters cannot leak an
+	// unhandled rejection.
+	let resolveFlight!: (result: CompactionResult | undefined) => void;
+	const flight: CompactionFlight = {
+		key,
+		startedAt: Date.now(),
+		notifiedDuplicate: false,
+		promise: new Promise<CompactionResult | undefined>((resolve) => {
+			resolveFlight = resolve;
+		}),
+	};
+	session.flight = flight;
+
 	try {
-		result = await deps.compact(
+		const result = await deps.compact(
 			event.preparation,
 			model,
 			auth.apiKey,
@@ -172,16 +215,22 @@ export async function handleSessionBeforeCompact(
 			false, // replayPrefix: not resolvable from an extension; see README
 			settings.summaryMaxTokens,
 		);
+		resolveFlight(result);
+
+		if (event.signal.aborted) return undefined;
+
+		return { compaction: result };
 	} catch (error) {
+		resolveFlight(undefined);
 		if (event.signal.aborted) return undefined;
 		ctx.ui.notify(
-			`Compaction with ${ref} failed: ${describeError(error)}. Falling back to the session model.`,
+			isTransientProviderError(error)
+				? `Compaction summariser ${ref} timed out (${describeError(error)}). qi's built-in compaction will take over. If this repeats, run /compact-model test or pick a faster model.`
+				: `Compaction with ${ref} failed: ${describeError(error)}. Falling back to the session model.`,
 			"warning",
 		);
 		return undefined;
+	} finally {
+		if (session.flight === flight) session.flight = undefined;
 	}
-
-	if (event.signal.aborted) return undefined;
-
-	return { compaction: result };
 }
