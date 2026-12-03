@@ -17,7 +17,7 @@ not in semantics:
 1. **Message roles.** Only `system` (summary instructions) and a final `user`
    message (the text to summarise) are accepted. Any tool call or tool message
    is rejected with the 400 above.
-2. **Response envelope.** `choices[0].message.content` is a JSON *string*
+2. **Response envelope.** On the direct API, `choices[0].message.content` is a JSON *string*
    carrying `{summary, input_chars, output_chars, latency_ms, input_tokens,
    finish_reason, notice, ocr_text}`. Persisting the raw content would store
    JSON as the summary.
@@ -129,3 +129,18 @@ provider calls.
 - **Unwrap per chunk via a custom `streamFn`.** Would require re-supplying the
   host's non-streaming completion path and creates a second drift surface; the
   single-message flattening avoids the need.
+## Addendum (2026-12-06): live route behaviour
+
+Live testing against qi 0.85.2 produced two corrections:
+
+1. **qi always streams compaction.** `compact()` calls `completeSimple`, which
+   streams internally and sends `stream: true` + `stream_options`. ScaleDown's
+   direct API rejects that with `400 Streaming is not supported for this model`.
+   The direct route therefore cannot summarise on qi 0.85.2. It fails once with
+   an actionable warning, blocks the ref for the session, and falls back to the
+   host. The OpenRouter/Kilo route supports streaming and remains usable.
+2. **The gateway strips the envelope.** `openrouter/scaledown/summarize`
+   returns the summary as plain markdown, not `{summary, finish_reason}`.
+   `unwrapScaleDownSummary` therefore accepts plain text on the gateway route
+   only; the direct route stays fail-closed. Gateway truncation is left to the
+   host's outer finish-reason check.

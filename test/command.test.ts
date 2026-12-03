@@ -44,6 +44,10 @@ const scaledownDirect = fakeModel("scaledown", "summarize-1", {
 	baseUrl: "https://api.scaledown.ai/v1",
 	maxTokens: 8_192,
 });
+const scaledownGateway = fakeModel("openrouter", "scaledown/summarize", {
+	baseUrl: "https://openrouter.ai/api/v1",
+	maxTokens: 4_000,
+});
 
 const allModels = [sessionModel, summariserModel, unauthenticatedModel];
 
@@ -503,13 +507,12 @@ describe("/compact-model test", () => {
 });
 
 describe("/compact-model test on ScaleDown", () => {
-	it("probes with a plain user message, unwraps the envelope, and reports the route budget", async () => {
-		seedHost(scaledownDirect.provider, scaledownDirect.id);
-		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
-		const envelope = JSON.stringify({ summary: "one sentence summary", finish_reason: "stop" });
+	it("probes the gateway route with a plain user message and accepts plain text", async () => {
+		seedHost(scaledownGateway.provider, scaledownGateway.id);
+		const { context, session } = setupWithModels([sessionModel, scaledownGateway]);
 		const complete = vi.fn().mockResolvedValue({
 			stopReason: "stop",
-			content: [{ type: "text", text: envelope }],
+			content: [{ type: "text", text: "## Goal\n\nFix the test." }],
 			usage: { input: 10, output: 3 },
 		});
 		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
@@ -517,31 +520,29 @@ describe("/compact-model test on ScaleDown", () => {
 		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
 
 		const [model, request, options] = complete.mock.calls[0]!;
-		expect(model).toBe(scaledownDirect);
-		expect(options.maxTokens).toBeLessThanOrEqual(1000);
+		expect(model).toBe(scaledownGateway);
+		expect(options.maxTokens).toBeLessThanOrEqual(4_000);
 		const messages = (request as { messages: unknown[] }).messages;
 		expect(messages).toHaveLength(1);
 		expect(messages[0]).toMatchObject({ role: "user" });
 		expect(JSON.stringify(messages)).not.toContain("toolResult");
 		const notice = context.notifications[0]?.message ?? "";
-		expect(notice).toContain("direct route");
-		expect(notice).toContain("budget 1000");
-		expect(notice).toContain("summary 20 chars");
+		expect(notice).toContain("gateway route");
+		expect(notice).toContain("budget 4000");
+		expect(notice).toContain("summary 22 chars");
 	});
 
-	it("warns when the ScaleDown envelope is malformed", async () => {
+	it("refuses to probe the direct route and names the OpenRouter remedy", async () => {
 		seedHost(scaledownDirect.provider, scaledownDirect.id);
 		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
-		const complete = vi.fn().mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "not json" }],
-			usage: { input: 1, output: 1 },
-		});
+		const complete = vi.fn();
 		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
 
 		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
+		expect(complete).not.toHaveBeenCalled();
 		expect(context.notifications[0]?.type).toBe("warning");
-		expect(context.notifications[0]?.message).toContain("envelope was malformed");
+		expect(context.notifications[0]?.message).toContain("rejects streaming");
+		expect(context.notifications[0]?.message).toContain("openrouter/scaledown/summarize");
 	});
 });
 

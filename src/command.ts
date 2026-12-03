@@ -440,6 +440,14 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	const started = Date.now();
 	const now = Date.now();
 	const scaleDown = isScaleDownSummariser(model);
+	if (scaleDown && scaleDownRoute(model) === "direct") {
+		notify(
+			ctx,
+			`${ref} is on ScaleDown's direct API, which rejects streaming requests; qi always streams compaction. The probe would fail with a bare 400. Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
+			"warning",
+		);
+		return;
+	}
 	let response: AssistantMessage;
 	try {
 		// ScaleDown accepts only a single user message, so its probe is plain text
@@ -533,7 +541,7 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	}
 	if (scaleDown) {
 		const raw = response.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-		const unwrapped = unwrapScaleDownSummary(raw);
+		const unwrapped = unwrapScaleDownSummary(raw, { allowPlainText: scaleDownRoute(model) === "gateway" });
 		if (!unwrapped.ok) {
 			notify(
 				ctx,

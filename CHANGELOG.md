@@ -19,6 +19,8 @@
 ### Fixed
 
 - A corrupt or unreadable global settings file is detected before writing (pre-drain) and after `flush()` (post-drain), so `/compact-model` never reports a write that silently did nothing.
+- OpenRouter/Kilo ScaleDown responses are accepted as plain markdown: the gateway strips ScaleDown's `{summary, finish_reason}` envelope (verified live). The direct route stays fail-closed on non-JSON output.
+- ScaleDown's **direct** API rejects qi's streaming compaction request (`400 Streaming is not supported for this model`). That permanent incompatibility now produces one actionable warning naming the OpenRouter route and blocks the ref for the session instead of repeating a bare `400 status code (no body)`. README now marks the direct route as unsupported on qi >= 0.85 and recommends `openrouter/scaledown/summarize`.
 
 ## [0.8.0] - 2026-12-03
 

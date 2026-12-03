@@ -42,6 +42,8 @@
 | W-36 | `/compact-model` write-through, clear, status, and volatile write-failure fallback | W-35 | R-SUMMODEL-030 | `test/command.test.ts` |
 | W-37 | State v4 with merge-gated v3 selection import into qi settings, `.v3.bak`, retry on write failure | W-36 | R-SUMMODEL-031 | `test/config-migration-v4.test.ts`, `test/session-hydration.test.ts` |
 | W-38 | Docs: unified selection, precedence, scope, reload caveat, rollback; 0.9.0 | W-37 | ADR-0010 | review |
+| W-39 | Gateway plain-text unwrapping (OpenRouter/Kilo strip the ScaleDown envelope); direct route stays fail-closed | W-33 | R-SUMMODEL-027 (AC1b) | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
+| W-40 | Direct-route streaming incompatibility: one actionable warning naming the OpenRouter route, ref blocked for the session | W-39 | ADR-0009 addendum, R-SUMMODEL-028 | `test/summarise-scaledown.test.ts` |
 
 ## Verification strategy
 

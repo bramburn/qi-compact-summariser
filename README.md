@@ -198,35 +198,43 @@ different fallback or env override produces one advisory per session.
 ## Using ScaleDown as the summariser
 
 ScaleDown's `summarize` model is a cheap, purpose-built summariser. It is not a
-general chat model: it accepts only `system` + a final `user` message, returns a
-JSON envelope, and hard-caps its output. The extension ships a documented
-adapter (ADR-0009) so selecting it no longer produces
+general chat model: it accepts only `system` + a final `user` message, and
+hard-caps its output. The extension ships a documented adapter (ADR-0009) so
+selecting it no longer produces
 `400: Tool calls and tool messages are not supported`.
+
+> **Use the OpenRouter route.** ScaleDown's **direct** API rejects streaming
+> (`400 Streaming is not supported for this model`), and qi ≥ 0.85 always
+> streams compaction requests. A direct selection cannot summarise on those
+> builds: the extension warns once with this remedy, blocks the ref for the
+> session, and lets qi's built-in compaction take over. The OpenRouter/Kilo
+> route supports streaming and works.
 
 ### Routes and output budgets
 
-| Route | baseUrl | Advertised output | Effective budget |
-| --- | --- | --- | --- |
-| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 |
-| OpenRouter | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) |
+| Route | baseUrl | Advertised output | Effective budget | Works on qi ≥ 0.85 |
+| --- | --- | --- | --- | --- |
+| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 | no - rejects streaming |
+| OpenRouter / Kilo | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) | yes |
 
 The registry's `maxTokens` is an upper bound: the adapter never raises it, and
 only lowers it for the direct route's documented cap. A gateway's advertised
 limit is not a guarantee, so the **inner `finish_reason` in ScaleDown's JSON
 envelope** is always the authoritative truncation signal.
 
-**Recommendation:** prefer the OpenRouter route for compaction. Its 4x budget
-means richer summaries and fewer short truncations; you opt in by adding the
-model with `maxTokens: 4000` as shown in "A model you expect is not listed".
+**Recommendation:** use the OpenRouter route for compaction. Besides being the
+only route that works with qi's streaming compaction, its 4x budget means richer
+summaries and fewer short truncations; you opt in by adding the model with
+`maxTokens: 4000` as shown in "A model you expect is not listed".
 
 ### Setup
 
 The model must be registered with qi, because qi's OpenRouter catalog drops
 models that cannot drive tools (ADR-0001). Add it to
-`~/.qi/agent/models.json` (OpenRouter example above) or configure a direct
-ScaleDown provider pointing at `https://api.scaledown.ai/v1`. Auth uses the
-host's normal credential flow (`x-api-key` or `Authorization: Bearer` both work
-for ScaleDown), then select it:
+`~/.qi/agent/models.json` (OpenRouter example above). A direct provider pointing
+at `https://api.scaledown.ai/v1` can be registered, but see the streaming
+incompatibility above. Auth uses the host's normal credential flow (`x-api-key`
+or `Authorization: Bearer` both work for ScaleDown), then select it:
 
 ```
 /compact-model scaledown/summarize     # OpenRouter route, 4000 tokens
@@ -264,6 +272,7 @@ probe reports the effective budget. ScaleDown offers a higher limit on request
 | --- | --- | --- |
 | 400 "no input text" | Flattening produced nothing | Prevented before the call (silent abstain) |
 | 402 | Insufficient credits | One warning; built-in compaction takes over |
+| 400 "Streaming is not supported" | Direct API rejects qi's streaming request | One warning naming the OpenRouter route; the ref is blocked for the session |
 | 422 | Malformed request body | One warning naming a compatibility problem |
 | 500 / 504 | Inference unavailable / timeout | One transient warning (R-SUMMODEL-021) |
 | Inner `finish_reason: "length"` | Summary hit the cap | One warning; the summary is **not** persisted |

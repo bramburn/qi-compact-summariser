@@ -550,15 +550,21 @@ Source: ADR 0009.
 
 Priority: must
 
-Statement: ScaleDown returns a JSON string in `choices[0].message.content`
-carrying `{summary, finish_reason, notice, ...}`. The persisted summary is the
-parsed `summary` string (plus any host-appended file-operation block), never the
-raw envelope. Malformed or non-JSON content fails closed: one warning and no
-compaction, so R-SUMMODEL-007 still holds.
+Statement: ScaleDown's direct API returns a JSON string in
+`choices[0].message.content` carrying `{summary, finish_reason, notice, ...}`.
+The OpenRouter/Kilo gateway normalises that envelope away and returns the
+summary as plain markdown (verified live 2026-12-06). The persisted summary is
+the parsed `summary` string on the direct route, or the trimmed plain text on
+the gateway route (plus any host-appended file-operation block), never the raw
+envelope. Malformed content fails closed: one warning and no compaction, so
+R-SUMMODEL-007 still holds. On the gateway, truncation is decided by the host
+from the outer finish reason, which it rejects before returning a result.
 
 Acceptance criteria:
 
 - AC1: A documented example envelope yields exactly its `summary` value.
+- AC1b: A gateway plain-text summary is persisted verbatim; a direct-route
+ non-JSON body still fails closed.
 - AC2: The host-appended `<read-files>`/`<modified-files>` suffix is preserved
  after unwrapping.
 - AC3: Non-JSON, `{}`, `{summary: ""}`, and `{summary: 42}` each produce one

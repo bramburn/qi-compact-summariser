@@ -251,8 +251,21 @@ describe("ScaleDown response validation", () => {
 		expect(context.notifications).toHaveLength(0);
 	});
 
-	it("fails closed on malformed content", async () => {
+	it("accepts the gateway's plain-text summary (OpenRouter strips the envelope)", async () => {
 		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("## Goal\n\nFix the test.\n\n## Progress\n\n- done"));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result?.compaction?.summary).toContain("Fix the test.");
+		expect(context.notifications).toHaveLength(0);
+	});
+
+	it("fails closed on malformed content from the direct API", async () => {
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(fakeCompactionResult("not the documented envelope"));
 		const result = await handleSessionBeforeCompact(
@@ -279,6 +292,35 @@ describe("ScaleDown error mapping", () => {
 		const warnings = context.notifications.filter((n) => n.type === "warning");
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]?.message).toContain("insufficient credits");
+	});
+
+	it("explains the direct-API streaming rejection once and blocks the ref", async () => {
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 400 status code (no body)"));
+		const session = createSummariserSession();
+		expect(
+			await handleSessionBeforeCompact(
+				fakeCompactEvent({ preparation: { ...preparation() } as never }),
+				context.ctx,
+				session,
+			),
+		).toBeUndefined();
+		expect(session.capabilityBlockedRefs.has(`${directScaleDown.provider}/${directScaleDown.id}`)).toBe(true);
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("streaming");
+		expect(warnings[0]?.message).toContain("openrouter/scaledown/summarize");
+
+		// Blocked ref abstains silently from then on.
+		expect(
+			await handleSessionBeforeCompact(
+				fakeCompactEvent({ preparation: { ...preparation() } as never }),
+				context.ctx,
+				session,
+			),
+		).toBeUndefined();
+		expect(compactMock).toHaveBeenCalledTimes(1);
 	});
 
 	it("maps 422 to one malformed-request warning", async () => {

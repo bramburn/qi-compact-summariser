@@ -201,6 +201,25 @@ function normalizePreviousSummary(previous: string | undefined): string | undefi
 	return unwrapped.ok ? unwrapped.summary : previous;
 }
 
+function plainTextSummary(raw: string): UnwrapResult {
+	const summary = raw.trim();
+	if (summary.length === 0) {
+		return { ok: false, reason: "ScaleDown returned an empty summary" };
+	}
+	return { ok: true, summary, truncated: false };
+}
+
+/**
+ * ScaleDown's direct API rejects `stream: true`, but qi's `compact()` always
+ * requests a stream (completeSimple streams internally). This is a permanent
+ * incompatibility, not a transient failure: callers should advise the OpenRouter
+ * route and abstain.
+ */
+export function isScaleDownStreamingRejection(error: unknown): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	return /streaming is not supported/i.test(message);
+}
+
 export type UnwrapResult =
 	| { ok: true; summary: string; truncated: boolean; notice?: string }
 	| { ok: false; reason: string };
@@ -232,14 +251,21 @@ function findJsonObjectEnd(text: string): number {
 }
 
 /**
- * Fail closed: anything that is not a JSON object with a non-empty string
- * `summary` is rejected (R-SUMMODEL-027). The host appends its
+ * Fail closed for the direct API: anything that is not a JSON object with a
+ * non-empty string `summary` is rejected (R-SUMMODEL-027). The host appends its
  * `<read-files>`/`<modified-files>` block after the model text, so the trailing
  * suffix is preserved and re-appended after unwrapping (ADR-0009 G3).
+ *
+ * The OpenRouter/Kilo route normalises the envelope away and returns the summary
+ * as plain markdown, so `allowPlainText` accepts that form (observed live: the
+ * gateway strips ScaleDown's `{summary, finish_reason}` wrapper). Truncation is
+ * then decided by the host from the outer finish reason, which it already
+ * rejects before returning a result.
  */
-export function unwrapScaleDownSummary(raw: string): UnwrapResult {
+export function unwrapScaleDownSummary(raw: string, options: { allowPlainText?: boolean } = {}): UnwrapResult {
 	const text = raw.trimStart();
 	if (!text.startsWith("{")) {
+		if (options.allowPlainText) return plainTextSummary(raw);
 		return { ok: false, reason: "ScaleDown returned non-JSON content; expected the documented summary envelope" };
 	}
 	const end = findJsonObjectEnd(text);
@@ -250,13 +276,16 @@ export function unwrapScaleDownSummary(raw: string): UnwrapResult {
 	try {
 		parsed = JSON.parse(text.slice(0, end));
 	} catch {
+		if (options.allowPlainText) return plainTextSummary(raw);
 		return { ok: false, reason: "ScaleDown returned non-JSON content; expected the documented summary envelope" };
 	}
 	if (!isRecord(parsed)) {
+		if (options.allowPlainText) return plainTextSummary(raw);
 		return { ok: false, reason: "ScaleDown envelope was not a JSON object" };
 	}
 	const summary = parsed.summary;
 	if (typeof summary !== "string" || summary.trim().length === 0) {
+		if (options.allowPlainText) return plainTextSummary(raw);
 		return { ok: false, reason: "ScaleDown envelope missing a non-empty `summary` string" };
 	}
 	const suffix = text.slice(end).trimEnd();

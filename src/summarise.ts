@@ -27,6 +27,7 @@ import { awaitFlight, type CompactionFlight, dropDeadFlight, flightKey, flightKi
 import { settleProactive } from "./proactive.ts";
 import {
 	flattenTranscript,
+	isScaleDownStreamingRejection,
 	isScaleDownSummariser,
 	resolveScaleDownBudget,
 	type ScaleDownRoute,
@@ -78,7 +79,7 @@ function acceptScaleDownResult(
 	route: ScaleDownRoute,
 	budget: number,
 ): CompactionResult | undefined {
-	const unwrapped = unwrapScaleDownSummary(result.summary);
+	const unwrapped = unwrapScaleDownSummary(result.summary, { allowPlainText: route === "gateway" });
 	if (!unwrapped.ok) {
 		ctx.ui.notify(
 			`ScaleDown summariser ${ref} returned a response the adapter could not read (${unwrapped.reason}). Falling back to qi's built-in compaction.`,
@@ -330,6 +331,23 @@ export async function handleSessionBeforeCompact(
 		const errorClass = classifyCompactionError(error);
 		debugLog(`flight ${key}: rejected (${errorClass})`);
 		if (event.signal.aborted || errorClass === "abort") return undefined;
+
+		// qi's compact() always streams (completeSimple streams internally), but
+		// ScaleDown's direct API rejects `stream: true` with a 400. The host
+		// surfaces that as "400 status code (no body)", so classify by route and
+		// class, then send the user to the working gateway route once.
+		const errorMessage = error instanceof Error ? error.message : String(error);
+		if (scaleDownRouteKind === "direct" && (isScaleDownStreamingRejection(error) || /400/.test(errorMessage))) {
+			session.capabilityBlockedRefs.add(ref);
+			if (!session.warnedCapability) {
+				session.warnedCapability = true;
+				ctx.ui.notify(
+					`ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here. Use the OpenRouter route (openrouter/scaledown/summarize) or another model; falling back to qi's built-in compaction.`,
+					"warning",
+				);
+			}
+			return undefined;
+		}
 
 		if (errorClass === "capability") {
 			// Permanent configuration error, not a transient failure: block the ref
