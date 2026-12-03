@@ -7,6 +7,7 @@
  */
 
 import type { CompactionResult } from "@bramburn/qi-coding-agent";
+import { classifyCompactionError } from "./errors.ts";
 
 export interface CompactionFlight {
 	/** Identity of the preparation being summarised; equal keys coalesce. */
@@ -69,11 +70,11 @@ export function flightKey(preparation: unknown): string {
 	].join("|");
 }
 
-const TRANSIENT =
-	/\b50[234]\b|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
-
-/** True for gateway/provider transient failures worth naming in the warning. */
+/**
+ * True for gateway/provider transient failures worth naming in the warning.
+ * Thin wrapper over the shared taxonomy so existing callers and tests keep
+ * working (R-SUMMODEL-021).
+ */
 export function isTransientProviderError(error: unknown): boolean {
-	const text = error instanceof Error ? error.message : String(error);
-	return TRANSIENT.test(text);
+	return classifyCompactionError(error) === "transient";
 }
