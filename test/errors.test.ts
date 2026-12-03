@@ -44,3 +44,19 @@ describe("capabilityProviderName", () => {
 		expect(capabilityProviderName(new Error("400 tool messages not supported"))).toBeUndefined();
 	});
 });
+
+describe("ScaleDown status mapping", () => {
+	it("classifies 402 as billing", () => {
+		expect(classifyCompactionError(new Error('402: {"message":"Insufficient credits"}'))).toBe("billing");
+	});
+
+	it("classifies 422 and no-input-text 400s as request errors", () => {
+		expect(classifyCompactionError(new Error("422: malformed request body"))).toBe("request");
+		expect(classifyCompactionError(new Error('400: {"message":"no input text"}'))).toBe("request");
+	});
+
+	it("keeps 500/504 transient", () => {
+		expect(classifyCompactionError(new Error("error code: 504"))).toBe("transient");
+		expect(classifyCompactionError(new Error("500: inference unavailable"))).toBe("transient");
+	});
+});

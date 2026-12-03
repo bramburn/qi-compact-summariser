@@ -73,7 +73,8 @@
 				"ADR-0005",
 				"ADR-0006",
 				"ADR-0007",
-				"ADR-0008"
+				"ADR-0008",
+				"ADR-0009"
 			]
 		},
 		{
@@ -81,6 +82,13 @@
 			"type": "adr",
 			"path": "specs/adr/0008-proactive-threshold-pause.md",
 			"title": "Proactive threshold compaction, turn gate, and recoverable flights",
+			"status": "accepted"
+		},
+		{
+			"id": "ADR-0009",
+			"type": "adr",
+			"path": "specs/adr/0009-scaledown-adapter.md",
+			"title": "ScaleDown summariser adapter with route-aware output budgets",
 			"status": "accepted"
 		}
 	]

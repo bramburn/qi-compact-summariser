@@ -29,6 +29,12 @@ import { resolveExtensionSelection, sameModel } from "./effective.ts";
 import { canUseHostModelPicker, openHostModelPicker } from "./host-picker.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { ModelPickerComponent } from "./picker.ts";
+import {
+	isScaleDownSummariser,
+	resolveScaleDownBudget,
+	scaleDownRoute,
+	unwrapScaleDownSummary,
+} from "./providers/scaledown.ts";
 import { COMPACT_MODEL_ENV, parseModelRef, refToString } from "./resolve.ts";
 import type { SummariserSession } from "./session.ts";
 
@@ -426,29 +432,42 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	const { model, ref, label } = target;
 	const started = Date.now();
 	const now = Date.now();
+	const scaleDown = isScaleDownSummariser(model);
 	let response: AssistantMessage;
 	try {
-		// The probe includes a tool call + tool result pair, exactly like a real
-		// coding transcript. A summariser that rejects tool messages (e.g. a
-		// tool-incompatible proxy) now fails here instead of at compaction time.
-		response = await ctx.modelRegistry.complete(
-			model,
-			{
-				systemPrompt: "You summarise conversations. Reply with one short sentence.",
-				messages: [
+		// ScaleDown accepts only a single user message, so its probe is plain text
+		// and the envelope is unwrapped below. Other models get a tool call + tool
+		// result pair, exactly like a real coding transcript: a summariser that
+		// rejects tool messages fails here instead of at compaction time.
+		const messages = scaleDown
+			? [
 					{
-						role: "user",
+						role: "user" as const,
 						content: [
 							{
-								type: "text",
+								type: "text" as const,
+								text: "Summarise this in one sentence: the user asked to fix a failing test, the assistant read the file and found an off-by-one error.",
+							},
+						],
+						timestamp: now,
+					},
+				]
+			: [
+					{
+						role: "user" as const,
+						content: [
+							{
+								type: "text" as const,
 								text: "Summarise this in one sentence: the user asked to fix a failing test, the assistant read the file and found an off-by-one error.",
 							},
 						],
 						timestamp: now,
 					},
 					{
-						role: "assistant",
-						content: [{ type: "toolCall", id: "probe-call", name: "read", arguments: { path: "probe.txt" } }],
+						role: "assistant" as const,
+						content: [
+							{ type: "toolCall" as const, id: "probe-call", name: "read", arguments: { path: "probe.txt" } },
+						],
 						api: model.api,
 						provider: model.provider,
 						model: model.id,
@@ -460,20 +479,25 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 							totalTokens: 0,
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 						},
-						stopReason: "toolUse",
+						stopReason: "toolUse" as const,
 						timestamp: now + 1,
 					},
 					{
-						role: "toolResult",
+						role: "toolResult" as const,
 						toolCallId: "probe-call",
 						toolName: "read",
-						content: [{ type: "text", text: "probe file contents" }],
+						content: [{ type: "text" as const, text: "probe file contents" }],
 						isError: false,
 						timestamp: now + 2,
 					},
-				],
+				];
+		response = await ctx.modelRegistry.complete(
+			model,
+			{
+				systemPrompt: "You summarise conversations. Reply with one short sentence.",
+				messages,
 			},
-			{ maxTokens: 64 },
+			{ maxTokens: scaleDown ? Math.min(64, resolveScaleDownBudget(model)) : 64 },
 		);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -497,6 +521,33 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 			ctx,
 			`Summariser test: ${ref} (${label}) hit the token cap after ${elapsed}ms. Real summaries would truncate at this budget.`,
 			"warning",
+		);
+		return;
+	}
+	if (scaleDown) {
+		const raw = response.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+		const unwrapped = unwrapScaleDownSummary(raw);
+		if (!unwrapped.ok) {
+			notify(
+				ctx,
+				`Summariser test: ${ref} (${label}) responded, but the ScaleDown envelope was malformed (${unwrapped.reason}).`,
+				"warning",
+			);
+			return;
+		}
+		if (unwrapped.truncated) {
+			notify(
+				ctx,
+				`Summariser test: ${ref} (${label}) hit the ScaleDown output cap and returned an incomplete summary.`,
+				"warning",
+			);
+			return;
+		}
+		const budget = resolveScaleDownBudget(model);
+		notify(
+			ctx,
+			`Summariser test ok: ${ref} (${label}) — ScaleDown ${scaleDownRoute(model)} route, budget ${budget} tokens, summary ${unwrapped.summary.length} chars, responded in ${elapsed}ms (${tokens}).`,
+			"info",
 		);
 		return;
 	}

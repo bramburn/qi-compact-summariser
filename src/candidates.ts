@@ -10,6 +10,7 @@
 import type { Api, Model } from "@bramburn/qi-ai";
 import type { ModelRegistry } from "@bramburn/qi-coding-agent";
 import { fuzzyFilter } from "@bramburn/qi-tui";
+import { isScaleDownSummariser, resolveScaleDownBudget } from "./providers/scaledown.ts";
 import { getModelSelectorSearchText } from "./search.ts";
 
 export const MAX_PICKER_OPTIONS = 300;
@@ -49,9 +50,19 @@ export function formatTokens(tokens: number): string {
 	return String(tokens);
 }
 
+/**
+ * Effective output budget shown and ranked by the picker. ScaleDown's direct
+ * route hard-caps at 1000 even when the registry advertises more, so display
+ * the route-aware number (ADR-0009, R-SUMMODEL-026).
+ */
+export function outputBudget(model: Model<Api>): number {
+	return isScaleDownSummariser(model) ? resolveScaleDownBudget(model) : model.maxTokens;
+}
+
 /** Build a candidate from any registry model, including one the host selector returned. */
 export function toCandidate(model: Model<Api>): Candidate {
-	const parts = [`ctx ${formatTokens(model.contextWindow)}`, `out ${formatTokens(model.maxTokens)}`];
+	const maxTokens = outputBudget(model);
+	const parts = [`ctx ${formatTokens(model.contextWindow)}`, `out ${formatTokens(maxTokens)}`];
 	if (model.reasoning) parts.push("reasoning");
 	return {
 		provider: model.provider,
@@ -59,7 +70,7 @@ export function toCandidate(model: Model<Api>): Candidate {
 		name: model.name,
 		api: model.api,
 		contextWindow: model.contextWindow,
-		maxTokens: model.maxTokens,
+		maxTokens,
 		reasoning: model.reasoning,
 		searchText: getModelSelectorSearchText({ id: model.id, provider: model.provider, name: model.name }),
 		detail: parts.join(", "),
@@ -139,6 +150,10 @@ export function findCandidate(candidates: Candidate[], provider: string, modelId
 /** Effective summariser output budget, mirroring the host formula. */
 export function summaryBudget(model: Model<Api>, settings: { summaryMaxTokens?: number }): number {
 	const floor = Math.max(Math.floor(0.8 * 16384), 16_000);
-	const modelCap = model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY;
+	const modelCap = isScaleDownSummariser(model)
+		? resolveScaleDownBudget(model)
+		: model.maxTokens > 0
+			? model.maxTokens
+			: Number.POSITIVE_INFINITY;
 	return Math.min(floor, modelCap, settings.summaryMaxTokens ?? 16_384);
 }

@@ -31,6 +31,10 @@ import { fakeContext, fakeModel, fakeRegistry } from "./helpers.ts";
 const sessionModel = fakeModel("session-provider", "session-model", { maxTokens: 8_192 });
 const summariserModel = fakeModel("cheap-provider", "big-output", { maxTokens: 64_000 });
 const unauthenticatedModel = fakeModel("noauth-provider", "big-output", { maxTokens: 64_000 });
+const scaledownDirect = fakeModel("scaledown", "summarize-1", {
+	baseUrl: "https://api.scaledown.ai/v1",
+	maxTokens: 8_192,
+});
 
 const allModels = [sessionModel, summariserModel, unauthenticatedModel];
 
@@ -484,6 +488,49 @@ describe("/compact-model test", () => {
 
 		expect(context.notifications[0]?.type).toBe("warning");
 		expect(context.notifications[0]?.message).toContain("hit the token cap");
+	});
+});
+
+describe("/compact-model test on ScaleDown", () => {
+	it("probes with a plain user message, unwraps the envelope, and reports the route budget", async () => {
+		await saveSelection(scaledownDirect.provider, scaledownDirect.id);
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+		const envelope = JSON.stringify({ summary: "one sentence summary", finish_reason: "stop" });
+		const complete = vi.fn().mockResolvedValue({
+			stopReason: "stop",
+			content: [{ type: "text", text: envelope }],
+			usage: { input: 10, output: 3 },
+		});
+		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
+
+		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
+
+		const [model, request, options] = complete.mock.calls[0]!;
+		expect(model).toBe(scaledownDirect);
+		expect(options.maxTokens).toBeLessThanOrEqual(1000);
+		const messages = (request as { messages: unknown[] }).messages;
+		expect(messages).toHaveLength(1);
+		expect(messages[0]).toMatchObject({ role: "user" });
+		expect(JSON.stringify(messages)).not.toContain("toolResult");
+		const notice = context.notifications[0]?.message ?? "";
+		expect(notice).toContain("direct route");
+		expect(notice).toContain("budget 1000");
+		expect(notice).toContain("summary 20 chars");
+	});
+
+	it("warns when the ScaleDown envelope is malformed", async () => {
+		await saveSelection(scaledownDirect.provider, scaledownDirect.id);
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+		const complete = vi.fn().mockResolvedValue({
+			stopReason: "stop",
+			content: [{ type: "text", text: "not json" }],
+			usage: { input: 1, output: 1 },
+		});
+		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
+
+		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
+		expect(context.notifications[0]?.type).toBe("warning");
+		expect(context.notifications[0]?.message).toContain("envelope was malformed");
 	});
 });
 
