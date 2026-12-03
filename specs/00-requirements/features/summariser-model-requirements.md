@@ -136,6 +136,10 @@ Priority: must
 
 Statement: The host's refusal to persist a length-truncated summary is not
 weakened. The extension never fabricates a summary when the host call fails.
+When qi's `compactionModel` (`hostRef`) is itself the adapter model or a
+capability-blocked ref, "fall back" means one `compact()` call with the session
+model and the unmutated preparation, still under the host's truncation guard;
+it never means handing the request back to the broken `hostRef` unadapted.
 
 Acceptance criteria:
 
@@ -151,7 +155,10 @@ Priority: must
 
 Statement: Any failure while resolving a model, resolving auth, or calling the
 host emits at most one warning and returns `undefined`, so built-in compaction
-runs. The hook never throws.
+runs. If `hostRef` is a ScaleDown or capability-blocked ref, the hook instead
+runs one fallback `compact()` with `ctx.model` (R-SUMMODEL-035); returning
+`undefined` would make qi call the same broken model unadapted. A fallback
+failure is swallowed after that one warning. The hook never throws.
 
 Acceptance criteria:
 
@@ -561,9 +568,14 @@ Acceptance criteria:
 - AC4: Non-adapter models' `compact()` arguments are unchanged (pinned by a
  test).
 - AC5: An empty flattened transcript causes no host call and no notification.
-- AC6: The shaped window defaults to 200000, honours a finite
- `QI_SCALEDOWN_CHUNK_TOKENS`, clamps to at least 16000, never exceeds the
- registry window, and falls back to the default for malformed values.
+- AC6: The gateway chunk target defaults to 48000 input tokens, honours a
+ finite `QI_SCALEDOWN_CHUNK_TOKENS`, clamps to at least 16000 and to the
+ host's own ceiling, and falls back to the default for malformed values. The
+ shaped window is derived from the host's `floor(window * 0.4)` chunk formula,
+ never raises the registry window, and `event.preparation` is not mutated.
+- AC7: A gateway message estimated above half the chunk target is split on
+ newline boundaries into sequential `[part i/n]` user messages, so no single
+ message can form an unsplittable chunk.
 
 Source: ADR 0009.
 
@@ -716,3 +728,55 @@ Acceptance criteria:
  unresolvable.
 
 Source: ADR 0010.
+
+## R-SUMMODEL-034: Gateway chunk-safe shaping
+
+Priority: must
+
+Statement: On the ScaleDown gateway route, the adapter preserves message
+boundaries and order, renders tool calls and tool results as plain text, and
+splits oversized messages so the host's chunker, sequential folding, and
+split-and-retry always apply. It shapes the model's `contextWindow` so the
+host's chunk budget equals the 48000-token target (override
+`QI_SCALEDOWN_CHUNK_TOKENS`). It never mutates the host preparation and never
+chunks or retries itself.
+
+Acceptance criteria:
+
+- AC1: A 250000-character `toolResult` becomes at least three `[part i/n]`
+ user messages, each within the segment limit, with all lines preserved.
+- AC2: Zero `tool`/`toolResult` roles and zero `toolCall` blocks reach
+ `compact()`; message order is preserved for normal messages.
+- AC3: Default 48000 target yields `contextWindow` 120000 on a 1M model; an
+ `80000` override yields 200000; `1000` clamps to 16000; malformed values fall
+ back to the default; the registry window is never raised.
+- AC4: The input `preparation` and its arrays are unchanged after shaping.
+
+Source: ADR-0011.
+
+## R-SUMMODEL-035: Direct-route guard and session-model fallback
+
+Priority: must
+
+Statement: `/compact-model` never writes a direct-route ScaleDown ref
+(`api.scaledown.ai`) to qi's settings, because qi always streams and ScaleDown
+direct rejects streaming (W-40). Candidate rows and `status` surface the
+limitation, and proactive compaction is inert for such a ref. When the effective
+adapter call fails, or a blocked `hostRef` is encountered, the hook runs one
+fallback `compact()` with the session model and the unmutated preparation when
+that model is distinct, non-ScaleDown, non-blocked, and authenticated.
+
+Acceptance criteria:
+
+- AC1: Selecting `scaledown-direct/summarize` warns, names the OpenRouter
+ route, and does not change settings.
+- AC2: A gateway `504` with a healthy session model emits one warning with the
+ span diagnostics and the session-model name, then returns the fallback
+ compaction.
+- AC3: A second failed compaction in the same session emits no duplicate
+ warning and still falls back.
+- AC4: Aborts produce no notification, no fallback call, and no result.
+- AC5: With no session model, a ScaleDown or blocked `hostRef`, or a fallback
+ auth failure, the hook returns `undefined` without throwing.
+
+Source: ADR-0011.
