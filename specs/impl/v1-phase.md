@@ -67,3 +67,8 @@ settings are written, so nothing else needs reverting.
 - Reading or writing qi's `compactionModel` setting. ADR 0005 reads it through the
   exported `SettingsManager` for reconciliation, but writing qi settings remains
   forbidden.
+| W-25 | Error taxonomy (`src/errors.ts`): abort/transient/capability/length with ordering pinned to the incident trace | W-24 | R-SUMMODEL-021, R-SUMMODEL-024 | `test/errors.test.ts` |
+| W-26 | Flight recoverability: `ownerSignal`, `kind`, abort-aware `awaitFlight`, bounded `dropDeadFlight`, kind-aware coalescing, leak-proof lifecycle | W-25 | R-SUMMODEL-025 | `test/inflight.test.ts`, `test/summarise-concurrency.test.ts` |
+| W-27 | Capability abstention: per-session blocked refs, one actionable warning, qi-setting advisory, tool-laden `/compact-model test` probe | W-26 | R-SUMMODEL-024 | `test/summarise-capability.test.ts`, `test/command.test.ts` |
+| W-28 | Proactive threshold watcher and turn gate (`src/proactive.ts`, `turn_end`/`turn_start`) with bounded wait and inert paths | W-27 | R-SUMMODEL-022, R-SUMMODEL-023 | `test/proactive.test.ts` |
+| W-29 | State v3 with optional `proactiveThreshold`, lazy v2 to v3 migration and merge-gated explicit migration | W-28 | ADR-0007, ADR-0008 | `test/config-migration-v3.test.ts`, `test/config.test.ts` |

@@ -404,3 +404,105 @@ Acceptance criteria:
 - Non-transient failures keep the existing generic warning wording.
 
 Source: ADR 0006.
+
+## R-SUMMODEL-022: Proactive threshold compaction
+
+Priority: must
+
+Statement: When an extension summariser selection is effective, the extension
+watches context usage at the end of each turn. Once usage reaches the configured
+threshold (default 0.75 of the context window), it requests one background
+compaction through the host's extension-callable trigger and notifies the user
+once. Further triggers wait until usage grows by another 5 percentage points.
+The feature is completely inert when no extension selection resolves, when the
+extension defers to qi's `compactionModel`, when the summariser is
+capability-blocked, or when `QI_COMPACT_THRESHOLD=off`.
+
+Rationale: the host's own threshold compaction fires at
+`compaction.thresholdRatio` (default 0.8) and only *starts* background work at
+the turn boundary. Starting earlier leaves room for the summary to be ready
+before the hard overflow limit.
+
+Acceptance criteria:
+
+- AC1: `resolveThreshold` returns 0.75 by default, clamps finite values into
+  `[0.5, 0.95]`, ignores non-numeric input, and returns `off` for
+  `QI_COMPACT_THRESHOLD=off`.
+- AC2: The trigger fires once when ratio crosses the threshold and not again
+  until usage grows another 5 points.
+- AC3: No selection, host deferral, a capability-blocked summariser, or `off`
+  produce zero notifications and zero compaction requests.
+- AC4: The notification names the usage percentage and the effective summariser
+  ref.
+
+Source: ADR 0008.
+
+## R-SUMMODEL-023: Turn gate during a summariser flight
+
+Priority: must
+
+Statement: When a summariser flight is active, the next turn must not race past
+the context limit while the summary is being produced. On the host's awaited
+pre-turn event the extension waits for the active flight to settle (or for its
+owner to abort) before returning. The wait is bounded: waiting for a flight to
+*appear* after a proactive request is capped, and an aborted owner releases
+every waiter (R-SUMMODEL-025).
+
+Acceptance criteria:
+
+- AC1: With an active flight, the pre-turn handler resolves only after the
+  flight settles.
+- AC2: An owner abort releases the gate without throwing.
+- AC3: With no flight, the handler returns immediately.
+- AC4: The gate never blocks a turn indefinitely waiting for a proactive
+  summariser call to start.
+
+Source: ADR 0008.
+
+## R-SUMMODEL-024: Capability abstention for tool-incompatible summarisers
+
+Priority: must
+
+Statement: A 4xx response that rejects tool calls or tool messages is a
+permanent configuration error, not a transient failure. The extension records
+the summariser ref as capability-blocked for the session, emits exactly one
+actionable warning naming the ref, the provider, the fallback, and how to pick
+a tool-capable model, and returns `undefined` so qi's built-in compaction
+recovers. Later invocations abstain silently without issuing a host call.
+Explicitly re-selecting the model clears its block. Aborts stay silent and
+transient failures keep R-SUMMODEL-021 wording. If qi's own `compactionModel` is
+the blocked ref, one additional advisory explains that overflow recovery will
+keep failing until that setting changes; the extension never writes qi settings
+(ADR-0005).
+
+Acceptance criteria:
+
+- AC1: A ScaleDown-style `400 Tool calls and tool messages are not supported`
+  produces one warning and blocks the ref.
+- AC2: The next invocation makes no host call and emits no notification.
+- AC3: `/compact-model <ref>` unblocks that ref.
+- AC4: A 504 does not block the ref.
+- AC5: The no-selection path is unchanged.
+
+Source: ADR 0008.
+
+## R-SUMMODEL-025: Recoverable flight lifecycle
+
+Priority: must
+
+Statement: A compaction flight must never poison later compactions. Waiters
+release as soon as the owner aborts, flights with the `default` fallback key or
+a different `kind` serialise instead of reusing a result, and a flight whose
+owner was aborted but which never settles is dropped after a bounded grace so
+the next `/compact` issues a fresh host call. Every path after flight creation
+settles the flight and clears the session reference.
+
+Acceptance criteria:
+
+- AC1: An aborted owner releases a coalesced waiter silently with `undefined`.
+- AC2: The next invocation after a dead flight calls `compact()` again.
+- AC3: Identical entry lists with different kinds serialise.
+- AC4: `default`-key flights serialise.
+- AC5: Pre-call failures never leave `session.flight` set.
+
+Source: ADR 0008.
