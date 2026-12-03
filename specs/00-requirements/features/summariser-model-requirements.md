@@ -283,6 +283,8 @@ Source: user report - the custom picker did not look like qi's `/model`.
 
 ## R-SUMMODEL-016: Reconcile the two compaction-model arguments
 
+Status note: superseded in part by ADR-0010. The abstain-on-equality rule and dual-argument framing are replaced by R-SUMMODEL-030 and R-SUMMODEL-032; this requirement is kept for history.
+
 Priority: must
 
 Statement: The extension resolves both its own selection and qi's built-in
@@ -306,6 +308,8 @@ Source: ADR 0005.
 
 ## R-SUMMODEL-017: At most one override advisory per session
 
+Status note: superseded in part by ADR-0010. The one-advisory rule survives, but it now applies to an env override or a volatile fallback (R-SUMMODEL-033), not to a persisted extension selection.
+
 Priority: must
 
 Statement: When the extension overrides a different qi `compactionModel`, it
@@ -322,6 +326,8 @@ Acceptance criteria:
 Source: ADR 0005.
 
 ## R-SUMMODEL-018: Status reports both arguments and the winner
+
+Status note: superseded in part by ADR-0010. `status` now reports one persisted argument (R-SUMMODEL-030); `host` clears the qi setting instead of a second extension selection.
 
 Priority: must
 
@@ -544,15 +550,21 @@ Source: ADR 0009.
 
 Priority: must
 
-Statement: ScaleDown returns a JSON string in `choices[0].message.content`
-carrying `{summary, finish_reason, notice, ...}`. The persisted summary is the
-parsed `summary` string (plus any host-appended file-operation block), never the
-raw envelope. Malformed or non-JSON content fails closed: one warning and no
-compaction, so R-SUMMODEL-007 still holds.
+Statement: ScaleDown's direct API returns a JSON string in
+`choices[0].message.content` carrying `{summary, finish_reason, notice, ...}`.
+The OpenRouter/Kilo gateway normalises that envelope away and returns the
+summary as plain markdown (verified live 2026-12-06). The persisted summary is
+the parsed `summary` string on the direct route, or the trimmed plain text on
+the gateway route (plus any host-appended file-operation block), never the raw
+envelope. Malformed content fails closed: one warning and no compaction, so
+R-SUMMODEL-007 still holds. On the gateway, truncation is decided by the host
+from the outer finish reason, which it rejects before returning a result.
 
 Acceptance criteria:
 
 - AC1: A documented example envelope yields exactly its `summary` value.
+- AC1b: A gateway plain-text summary is persisted verbatim; a direct-route
+ non-JSON body still fails closed.
 - AC2: The host-appended `<read-files>`/`<modified-files>` suffix is preserved
  after unwrapping.
 - AC3: Non-JSON, `{}`, `{summary: ""}`, and `{summary: 42}` each produce one
@@ -597,3 +609,89 @@ Acceptance criteria:
  input text" path is unreachable in normal operation.
 
 Source: ADR 0009.
+
+## R-SUMMODEL-030: qi's `compactionModel` is the single source of truth
+
+Priority: must
+
+Statement: `/compact-model <ref>` validates the model against the registry and
+writes qi's `compactionModel` setting through the documented `SettingsManager`
+API. `/compact-model host`, `clear`, and `reset` clear that setting.
+`/compact-model status` reports exactly one persisted argument (the qi setting),
+the transient `QI_COMPACT_MODEL` override, any volatile fallback, and the
+effective winner. The extension never persists its own `selection` again.
+
+Acceptance criteria:
+
+- AC1: A successful selection calls `setCompactionModel({ provider, modelId })`
+ exactly once and reports that it applies to all sessions.
+- AC2: A failed settings write (thrown error or `drainErrors()` content) leaves
+ `session.selection` as a volatile fallback, emits exactly one warning, and
+ writes nothing to the state file.
+- AC3: Clearing calls `setCompactionModel(undefined)` and reports the resulting
+ effective model.
+- AC4: `status` never presents two persisted refs as competing arguments.
+- AC5: No state-file `selection` is written on any command path.
+
+Source: ADR 0010.
+
+## R-SUMMODEL-031: v3 -> v4 import migration
+
+Priority: must
+
+Statement: A v3 state file with a selection is imported into qi's
+`compactionModel` setting exactly once, lazily on load and through the
+merge-gated script. An existing qi setting always wins and is never overwritten.
+The original bytes are kept as `state.json.v3.bak`.
+
+Acceptance criteria:
+
+- AC1: v3 selection plus absent qi setting imports the selection, then writes a
+ v4 file with `selection: null`.
+- AC2: v3 selection plus present qi setting leaves the setting untouched,
+ discards the extension selection, and notifies once.
+- AC3: `.v3.bak` is byte-identical to the pre-migration file.
+- AC4: Re-running on v4 reports `already-v4` without rewriting.
+- AC5: A settings-write failure leaves the v3 file untouched, reports the
+ problem, and retries on the next load.
+- AC6: `proactiveThreshold` is carried over unchanged; corrupt documents are
+ quarantined as before.
+- AC7: The real migration is only run from the main checkout after merge.
+
+Source: ADR 0010.
+
+## R-SUMMODEL-032: Interception rule
+
+Priority: must
+
+Statement: The extension intercepts compaction only when a volatile fallback or
+`QI_COMPACT_MODEL` resolves, or when qi's `compactionModel` resolves to a
+ScaleDown adapter model. Every other case abstains so the host owns compaction.
+
+Acceptance criteria:
+
+- AC1: qi setting = ScaleDown model, no extension selection => `compact()` is
+ called once with the shaped preparation.
+- AC2: qi setting = non-adapter model => zero extension `compact()` calls.
+- AC3: No setting, no env, no fallback => zero extension `compact()` calls.
+- AC4: A capability-blocked ref in the qi setting produces one advisory and then
+ abstains.
+
+Source: ADR 0010, ADR 0009.
+
+## R-SUMMODEL-033: Effective precedence
+
+Priority: must
+
+Statement: The effective summariser is the first resolvable of: volatile
+write-failure fallback, `QI_COMPACT_MODEL`, qi's `compactionModel` (only when it
+is a ScaleDown adapter model), then the session model (host-owned).
+
+Acceptance criteria:
+
+- AC1: Table-driven tests pin every ordering pair.
+- AC2: An unresolvable higher-priority attempt falls through to the next one.
+- AC3: A non-adapter qi setting never causes interception, even when it is
+ unresolvable.
+
+Source: ADR 0010.

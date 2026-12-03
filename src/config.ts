@@ -1,51 +1,85 @@
 /**
- * Persisted selection state for the compaction summariser model.
+ * Persisted state for the compaction summariser.
  *
- * The state lives in an extension-owned file, never in qi's settings schema, so
- * installing or removing this extension never requires a settings migration.
+ * v4 (ADR-0010): qi's `compactionModel` setting is the single source of truth,
+ * so the extension no longer persists a selection. The state file carries only
+ * the proactive threshold (ADR-0008) and a strict `selection: null` marker so
+ * old documents remain detectable.
  *
- * v3 (ADR-0007/0008): `{ version: 3, selection, proactiveThreshold?,
- * updatedAt }`. Reads are total, writes are atomic, and v1/v2 documents are
- * migrated lazily after a one-time `.v1.bak` / `.v2.bak` backup. Invalid
- * documents are quarantined as `<path>.corrupt-<timestamp>` instead of being
- * overwritten.
+ * Reads are total, writes atomic, and v1/v2/v3 documents migrate lazily with a
+ * one-time byte-identical `.v1.bak` / `.v2.bak` / `.v3.bak`. A v3 selection is
+ * imported into qi's setting exactly once (R-SUMMODEL-031): an existing qi
+ * setting wins, and a failed settings write leaves the v3 file untouched so the
+ * next load retries.
  */
 
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@bramburn/qi-coding-agent";
+import { type HostSettingsWriter, readHostCompactionModel, writeHostCompactionModel } from "./host-setting.ts";
 import type { ModelRef } from "./resolve.ts";
 import { deleteFile, fileExists, readTextIfExists, writeTextAtomic } from "./storage.ts";
 
-export const STATE_VERSION = 3;
+export const STATE_VERSION = 4;
 export type { ModelRef };
 
-/** v2: the on-disk shape before proactive threshold persistence. */
 export interface PersistedStateV2 {
 	version: 2;
 	selection: ModelRef | null;
-	/** ISO-8601; written on every save. */
 	updatedAt: string;
 }
 
-/** v3: the on-disk shape after this change. */
 export interface PersistedStateV3 {
 	version: 3;
 	selection: ModelRef | null;
-	/** Proactive compaction threshold (ADR-0008); absent means the default. */
 	proactiveThreshold?: number;
-	/** ISO-8601; written on every save. */
 	updatedAt: string;
 }
 
-export type MigrationOutcome = "missing" | "already-v3" | "migrated" | "quarantined";
+/** v4 on-disk shape. `selection` is a strict `null`; nothing else is valid. */
+export interface PersistedStateV4 {
+	version: 4;
+	selection: null;
+	proactiveThreshold?: number;
+	updatedAt: string;
+}
+
+/** v4 state as exposed to callers (no selection field). */
+export interface LoadedState {
+	version: 4;
+	proactiveThreshold?: number;
+	updatedAt: string;
+}
+
+export type MigrationOutcome =
+	| "missing"
+	| "already-v4"
+	| "migrated"
+	| "imported"
+	| "superseded"
+	| "import-failed"
+	| "quarantined";
 
 export interface LoadedSelection {
-	state: PersistedStateV3;
-	/** Set when an older file was upgraded in memory (and re-written atomically). */
-	migratedFrom?: 1 | 2;
-	/** Set when the file existed but was unreadable/invalid; caller reports once. */
+	state: LoadedState;
+	/**
+	 * A v3 selection that is not yet safely imported. Present when the import
+	 * was deferred (no cwd), failed (settings write error), or superseded by an
+	 * existing qi setting. Callers may use it as a volatile fallback; it is
+	 * never persisted again.
+	 */
+	legacySelection?: ModelRef;
+	migratedFrom?: 1 | 2 | 3;
+	importOutcome?: "imported" | "superseded" | "deferred" | "failed";
+	/** Set when the file existed but was unreadable/invalid, or an import failed. */
 	problem?: string;
+}
+
+export interface LoadOptions {
+	/** Required to import a v3 selection into qi's settings. */
+	cwd?: string;
+	/** Injectable settings writer for tests. */
+	writer?: HostSettingsWriter;
 }
 
 interface LoadOutcome extends LoadedSelection {
@@ -55,19 +89,12 @@ interface LoadOutcome extends LoadedSelection {
 /** Deterministic timestamp for an empty state, so repeated loads are identical. */
 const EMPTY_UPDATED_AT = new Date(0).toISOString();
 
-function emptyState(): PersistedStateV3 {
-	return { version: STATE_VERSION, selection: null, updatedAt: EMPTY_UPDATED_AT };
+function emptyState(): LoadedState {
+	return { version: STATE_VERSION, updatedAt: EMPTY_UPDATED_AT };
 }
 
 export function getStatePath(): string {
 	return join(getAgentDir(), "extensions", "qi-compact-summariser", "state.json");
-}
-
-/** Flatten a loaded state for callers that speak `{ provider, modelId }`. */
-export function stateFields(state: PersistedStateV3): { provider: string | null; modelId: string | null } {
-	return state.selection
-		? { provider: state.selection.provider, modelId: state.selection.modelId }
-		: { provider: null, modelId: null };
 }
 
 function describeError(error: unknown): string {
@@ -78,7 +105,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Strict: non-empty provider and modelId strings, or `null`. */
 function parseSelection(value: unknown): ModelRef | null | undefined {
 	if (value === null) return null;
 	if (!isRecord(value)) return undefined;
@@ -88,18 +114,12 @@ function parseSelection(value: unknown): ModelRef | null | undefined {
 	return { provider, modelId };
 }
 
-/** `undefined` when absent; `false` when present but invalid. */
 function parseThreshold(value: unknown): number | undefined | false {
 	if (value === undefined) return undefined;
 	if (typeof value === "number" && Number.isFinite(value)) return value;
 	return false;
 }
 
-/**
- * Map a v1 document (`{ version: 1, provider, modelId, selectedAt }`) to v2.
- * Throws on shapes that are not a usable v1 document, so the caller can
- * quarantine instead of guessing.
- */
 export function migrateV1ToV2(raw: unknown): PersistedStateV2 {
 	if (!isRecord(raw) || raw.version !== 1) {
 		throw new Error("not a version 1 state document");
@@ -122,7 +142,6 @@ export function migrateV1ToV2(raw: unknown): PersistedStateV2 {
 	};
 }
 
-/** Carry a validated v2 document forward without changing its values. */
 export function migrateV2ToV3(raw: unknown): PersistedStateV3 {
 	if (!isRecord(raw) || raw.version !== 2) {
 		throw new Error("not a version 2 state document");
@@ -137,11 +156,18 @@ export function migrateV2ToV3(raw: unknown): PersistedStateV3 {
 	return { version: 3, selection, updatedAt: raw.updatedAt };
 }
 
-function serialize(state: PersistedStateV3): string {
+function serialize(state: PersistedStateV4): string {
 	return `${JSON.stringify(state, null, "\t")}\n`;
 }
 
-/** Best-effort move of an unusable file out of the way. */
+function toLoaded(state: PersistedStateV4): LoadedState {
+	return {
+		version: 4,
+		...(state.proactiveThreshold === undefined ? {} : { proactiveThreshold: state.proactiveThreshold }),
+		updatedAt: state.updatedAt,
+	};
+}
+
 async function quarantine(path: string, reason: string): Promise<string> {
 	const target = `${path}.corrupt-${Date.now()}`;
 	try {
@@ -152,13 +178,115 @@ async function quarantine(path: string, reason: string): Promise<string> {
 	}
 }
 
-/** Keep the original bytes once; never overwrite an existing backup. */
 async function backupOnce(backup: string, raw: string): Promise<void> {
 	if (await fileExists(backup)) return;
 	await writeTextAtomic(backup, raw);
 }
 
-async function loadStateAt(path: string): Promise<LoadOutcome> {
+/** Parse a validated v3 document into the values the v4 step needs. */
+function parseV3(raw: unknown): { selection: ModelRef | null; threshold?: number; updatedAt: string } {
+	if (!isRecord(raw) || raw.version !== 3) {
+		throw new Error("not a version 3 state document");
+	}
+	const selection = parseSelection(raw.selection);
+	if (selection === undefined) {
+		throw new Error("selection must be { provider, modelId } or null");
+	}
+	if (typeof raw.updatedAt !== "string") {
+		throw new Error("updatedAt must be a string");
+	}
+	const proactiveThreshold = parseThreshold(raw.proactiveThreshold);
+	if (proactiveThreshold === false) {
+		throw new Error("proactiveThreshold must be a finite number");
+	}
+	return { selection, threshold: proactiveThreshold, updatedAt: raw.updatedAt };
+}
+
+/**
+ * v3 -> v4, including the one authorized automatic settings write
+ * (R-SUMMODEL-031). A selection is only discarded after it has either been
+ * imported successfully or been superseded by an existing qi setting.
+ */
+async function migrateV3ToV4(
+	path: string,
+	raw: string,
+	values: { selection: ModelRef | null; threshold?: number; updatedAt: string },
+	options: LoadOptions,
+	migratedFrom?: 1 | 2,
+): Promise<LoadOutcome> {
+	const next: PersistedStateV4 = {
+		version: 4,
+		selection: null,
+		...(values.threshold === undefined ? {} : { proactiveThreshold: values.threshold }),
+		updatedAt: values.updatedAt,
+	};
+	const base: LoadedSelection = {
+		state: toLoaded(next),
+		...(migratedFrom === undefined ? {} : { migratedFrom }),
+	};
+
+	const commit = async (
+		outcome: MigrationOutcome,
+		importOutcome: LoadedSelection["importOutcome"],
+		legacySelection?: ModelRef,
+	): Promise<LoadOutcome> => {
+		try {
+			// The original bytes are kept under the version they actually were.
+			// A chained v1/v2 file already gets its own backup here.
+			await backupOnce(`${path}.v${migratedFrom ?? 3}.bak`, raw);
+			await writeTextAtomic(path, serialize(next));
+			return {
+				...base,
+				status: outcome,
+				...(importOutcome ? { importOutcome } : {}),
+				...(legacySelection ? { legacySelection } : {}),
+			};
+		} catch (error) {
+			return {
+				...base,
+				status: outcome,
+				...(importOutcome ? { importOutcome } : {}),
+				...(legacySelection ? { legacySelection } : {}),
+				problem: `Migrated ${path} in memory but could not persist it: ${describeError(error)}`,
+			};
+		}
+	};
+
+	if (!values.selection) {
+		return commit("migrated", "imported");
+	}
+
+	// Without a cwd the import cannot touch qi's settings. Leave the file as it
+	// was (no data loss) and expose the selection as a volatile fallback.
+	if (!options.cwd) {
+		return {
+			...base,
+			status: "migrated",
+			importOutcome: "deferred",
+			legacySelection: values.selection,
+		};
+	}
+
+	const hostRef = readHostCompactionModel({ cwd: options.cwd });
+	if (hostRef) {
+		// Never overwrite an existing user setting.
+		return commit("superseded", "superseded");
+	}
+
+	const written = await writeHostCompactionModel({ cwd: options.cwd }, values.selection, options.writer);
+	if (!written.ok) {
+		return {
+			...base,
+			status: "import-failed",
+			importOutcome: "failed",
+			legacySelection: values.selection,
+			problem: `Could not import the version 3 selection (${values.selection.provider}/${values.selection.modelId}) into qi's compaction model: ${written.error}. The selection is used for this session and the import will be retried on the next load.`,
+		};
+	}
+	return commit("imported", "imported");
+}
+
+async function loadStateAt(path: string, options: LoadOptions): Promise<LoadOutcome> {
 	let raw: string | undefined;
 	try {
 		raw = await readTextIfExists(path);
@@ -191,10 +319,13 @@ async function loadStateAt(path: string): Promise<LoadOutcome> {
 		};
 	}
 
-	if (parsed.version === 1) {
-		let migrated: PersistedStateV3;
+	// Chain v1/v2 into a v3 value, keeping the original bytes as that hop's
+	// backup, then run the single v3 -> v4 import step.
+	if (parsed.version === 1 || parsed.version === 2) {
+		let v3: PersistedStateV3;
+		const from = parsed.version;
 		try {
-			migrated = migrateV2ToV3(migrateV1ToV2(parsed));
+			v3 = parsed.version === 1 ? migrateV2ToV3(migrateV1ToV2(parsed)) : migrateV2ToV3(parsed);
 		} catch (error) {
 			return {
 				state: emptyState(),
@@ -202,24 +333,19 @@ async function loadStateAt(path: string): Promise<LoadOutcome> {
 				status: "quarantined",
 			};
 		}
-		try {
-			await backupOnce(`${path}.v1.bak`, raw);
-			await writeTextAtomic(path, serialize(migrated));
-			return { state: migrated, migratedFrom: 1, status: "migrated" };
-		} catch (error) {
-			return {
-				state: migrated,
-				migratedFrom: 1,
-				problem: `Migrated ${path} in memory but could not persist it: ${describeError(error)}`,
-				status: "migrated",
-			};
-		}
+		return migrateV3ToV4(
+			path,
+			raw,
+			{ selection: v3.selection, threshold: v3.proactiveThreshold, updatedAt: v3.updatedAt },
+			options,
+			from,
+		);
 	}
 
-	if (parsed.version === 2) {
-		let migrated: PersistedStateV3;
+	if (parsed.version === 3) {
+		let values: ReturnType<typeof parseV3>;
 		try {
-			migrated = migrateV2ToV3(parsed);
+			values = parseV3(parsed);
 		} catch (error) {
 			return {
 				state: emptyState(),
@@ -227,18 +353,7 @@ async function loadStateAt(path: string): Promise<LoadOutcome> {
 				status: "quarantined",
 			};
 		}
-		try {
-			await backupOnce(`${path}.v2.bak`, raw);
-			await writeTextAtomic(path, serialize(migrated));
-			return { state: migrated, migratedFrom: 2, status: "migrated" };
-		} catch (error) {
-			return {
-				state: migrated,
-				migratedFrom: 2,
-				problem: `Migrated ${path} in memory but could not persist it: ${describeError(error)}`,
-				status: "migrated",
-			};
-		}
+		return migrateV3ToV4(path, raw, values, options);
 	}
 
 	if (parsed.version !== STATE_VERSION) {
@@ -249,11 +364,11 @@ async function loadStateAt(path: string): Promise<LoadOutcome> {
 		};
 	}
 
-	const selection = parseSelection(parsed.selection);
-	if (selection === undefined) {
+	// v4 is strict: nothing but a null selection is accepted.
+	if (parsed.selection !== null) {
 		return {
 			state: emptyState(),
-			problem: await quarantine(path, `Ignoring ${path}: selection must be { provider, modelId } or null`),
+			problem: await quarantine(path, `Ignoring ${path}: version 4 selection must be null`),
 			status: "quarantined",
 		};
 	}
@@ -275,45 +390,25 @@ async function loadStateAt(path: string): Promise<LoadOutcome> {
 
 	return {
 		state: {
-			version: 3,
-			selection,
+			version: 4,
 			...(proactiveThreshold === undefined ? {} : { proactiveThreshold }),
 			updatedAt: parsed.updatedAt,
 		},
-		status: "already-v3",
+		status: "already-v4",
 	};
 }
 
 /**
- * Read the persisted selection.
- *
- * Every failure mode degrades to "no selection" and quarantines the bad file;
- * a broken state file must never break compaction.
+ * Read persisted state, performing the lazy v3 -> v4 import when `cwd` is
+ * supplied. Without a cwd a v3 selection is deferred (never written to qi
+ * settings from a context that cannot resolve them).
  */
-export async function loadSelection(): Promise<LoadedSelection> {
-	const { status: _status, ...loaded } = await loadStateAt(getStatePath());
+export async function loadSelection(options: LoadOptions = {}): Promise<LoadedSelection> {
+	const { status: _status, ...loaded } = await loadStateAt(getStatePath(), options);
 	return loaded;
 }
 
-/**
- * Persist a selection atomically as a full v3 document.
- *
- * An existing `proactiveThreshold` is preserved: selecting a model must not
- * silently reset the user's proactive setting.
- */
-export async function saveSelection(provider: string, modelId: string): Promise<void> {
-	const existing = await loadSelection().catch(() => undefined);
-	const state: PersistedStateV3 = {
-		version: STATE_VERSION,
-		selection: { provider, modelId },
-		...(existing?.state.proactiveThreshold === undefined
-			? {}
-			: { proactiveThreshold: existing.state.proactiveThreshold }),
-		updatedAt: new Date().toISOString(),
-	};
-	await writeTextAtomic(getStatePath(), serialize(state));
-}
-
+/** Remove the extension's state file. Used only for migration cleanup/tests. */
 export async function clearSelection(): Promise<void> {
 	const path = getStatePath();
 	if (await fileExists(path)) {
@@ -325,16 +420,13 @@ export async function clearSelection(): Promise<void> {
  * One-time explicit migration entry point (`bun run migrate-state`), or lazy
  * upgrade through `loadSelection()`. Never creates a file when none exists.
  */
-export async function runStateMigration(path: string): Promise<{ outcome: MigrationOutcome; detail?: string }> {
-	const loaded = await loadStateAt(path);
-	switch (loaded.status) {
-		case "missing":
-			return { outcome: "missing" };
-		case "already-v3":
-			return { outcome: "already-v3" };
-		case "migrated":
-			return { outcome: "migrated", detail: loaded.problem };
-		case "quarantined":
-			return { outcome: "quarantined", detail: loaded.problem };
-	}
+export async function runStateMigration(
+	path: string,
+	options: LoadOptions = {},
+): Promise<{ outcome: MigrationOutcome; detail?: string }> {
+	const loaded = await loadStateAt(path, options);
+	return {
+		outcome: loaded.status,
+		...(loaded.problem ? { detail: loaded.problem } : {}),
+	};
 }

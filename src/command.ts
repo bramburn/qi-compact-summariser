@@ -24,10 +24,9 @@ import {
 	summaryBudget,
 	toCandidate,
 } from "./candidates.ts";
-import { clearSelection, loadSelection, saveSelection, stateFields } from "./config.ts";
-import { resolveExtensionSelection, sameModel } from "./effective.ts";
+import { describeSource, planSummariser, resolveEnvSelection } from "./effective.ts";
 import { canUseHostModelPicker, openHostModelPicker } from "./host-picker.ts";
-import { readHostCompactionModel } from "./host-setting.ts";
+import { readHostCompactionModel, writeHostCompactionModel } from "./host-setting.ts";
 import { ModelPickerComponent } from "./picker.ts";
 import {
 	isScaleDownSummariser,
@@ -112,16 +111,6 @@ function refreshCandidates(ctx: ExtensionContext, session: SummariserSession): C
 	session.registry = ctx.modelRegistry;
 	session.candidates = collectCandidates(ctx.modelRegistry);
 	return session.candidates;
-}
-
-function resolveCurrent(
-	ctx: ExtensionContext,
-	session: SummariserSession,
-	state: { provider: string | null; modelId: string | null },
-):
-	| { model: Model<Api>; selection: { source: "session" | "env" | "state"; provider: string; modelId: string } }
-	| undefined {
-	return resolveExtensionSelection({ registry: ctx.modelRegistry, session, state });
 }
 
 /** Resolve qi's built-in ref through the same registry the extension uses. */
@@ -303,13 +292,19 @@ async function pickWithinGroup(
 }
 
 async function selectCandidate(ctx: ExtensionContext, session: SummariserSession, candidate: Candidate): Promise<void> {
+	const ref = `${candidate.provider}/${candidate.modelId}`;
 	const current = ctx.model;
 	if (current && current.provider === candidate.provider && current.id === candidate.modelId) {
-		session.selection = { provider: candidate.provider, modelId: candidate.modelId };
-		await clearSelection();
+		const cleared = await writeHostCompactionModel(ctx, undefined);
+		session.selection = undefined;
+		session.warnedOverride = false;
+		if (!cleared.ok) {
+			notify(ctx, `Could not clear qi's compaction model: ${cleared.error}. It may still apply.`, "warning");
+			return;
+		}
 		notify(
 			ctx,
-			`${candidate.ref} is the session model. Selection cleared; compaction keeps using the session model.`,
+			`${ref} is the session model. qi's compaction model was cleared; compaction uses each session's own model.`,
 			"info",
 		);
 		return;
@@ -317,7 +312,7 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 
 	const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
 	if (!model) {
-		notify(ctx, `Model ${candidate.ref} is no longer in the registry.`, "warning");
+		notify(ctx, `Model ${ref} is no longer in the registry.`, "warning");
 		return;
 	}
 
@@ -325,28 +320,31 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 	if (!auth.ok) {
 		notify(
 			ctx,
-			`Cannot use ${candidate.ref} for summarisation: ${auth.error}. Configure auth for "${candidate.provider}" first.`,
+			`Cannot use ${ref} for summarisation: ${auth.error}. Configure auth for "${candidate.provider}" first.`,
 			"warning",
 		);
 		return;
 	}
 
-	session.selection = { provider: candidate.provider, modelId: candidate.modelId };
 	// Explicitly re-choosing a model clears its capability abstention so the
 	// user can retry it after a provider-side fix (R-SUMMODEL-024).
 	session.capabilityBlockedRefs.delete(candidate.ref);
 	session.warnedCapability = false;
-	try {
-		await saveSelection(candidate.provider, candidate.modelId);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+	session.warnedOverride = false;
+
+	const written = await writeHostCompactionModel(ctx, { provider: candidate.provider, modelId: candidate.modelId });
+	if (!written.ok) {
+		// ADR-0010: never persist a selection again; keep it volatile so the
+		// user's choice still works for this session.
+		session.selection = { provider: candidate.provider, modelId: candidate.modelId };
 		notifyPersistFailureOnce(
 			ctx,
 			session,
-			`Selected ${candidate.ref} for this session, but could not persist it: ${message}. The choice applies to this session only.`,
+			`Could not write qi settings (${written.error}); using ${ref} for this session only.`,
 		);
 		return;
 	}
+	session.selection = undefined;
 
 	const budget = summaryBudget(model, {});
 	const warning =
@@ -355,48 +353,48 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 			: "";
 	notify(
 		ctx,
-		`Compaction summariser: ${candidate.ref} (ctx ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, budget ${budget}).${warning}`,
+		`Compaction model set to ${ref} in qi settings (global) — applies to all sessions; running sessions pick it up after /reload or restart. Context ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, budget ${budget}.${warning}`,
 		"info",
 	);
 }
 
 async function runStatus(ctx: ExtensionContext, session: SummariserSession): Promise<void> {
-	const loaded = await loadSelection();
-	if (loaded.problem) notify(ctx, loaded.problem, "warning");
-	const state = stateFields(loaded.state);
 	const hostRef = readHostCompactionModel(ctx);
-	const resolved = resolveCurrent(ctx, session, state);
+	const envRaw = process.env[COMPACT_MODEL_ENV]?.trim();
+	const envResolved = resolveEnvSelection(ctx.modelRegistry, envRaw);
+	const plan = planSummariser({ registry: ctx.modelRegistry, session, hostRef });
 	const lines: string[] = [];
 	let level: "info" | "warning" = "info";
 
-	if (resolved) {
-		const { model, selection } = resolved;
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-		const authLabel = auth.ok ? "auth ok" : `no auth (${auth.error})`;
+	lines.push(`qi compaction model: ${hostRef ?? "none"} (persisted, global)`);
+	if (envRaw) {
+		lines.push(`Environment override: ${envRaw}${envResolved ? "" : " (unresolvable)"}`);
+	}
+	if (session.selection) {
+		lines.push(`Session-only fallback: ${refToString(session.selection)} (qi settings write failed; not persisted)`);
+	}
+
+	if (plan.kind === "use") {
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(plan.model);
 		if (!auth.ok) level = "warning";
-		lines.push(`Summariser model: ${refToString(selection)} [${selection.source}] ${authLabel}`);
-	} else {
-		const configured =
-			state.provider && state.modelId ? ` (persisted ${state.provider}/${state.modelId} is unavailable)` : "";
-		lines.push(`Summariser model: none configured${configured}`);
-	}
-
-	lines.push(hostRef ? `qi compaction model: ${hostRef}` : "qi compaction model: none");
-
-	if (resolved && hostRef) {
-		const ref = refToString(resolved.selection);
 		lines.push(
-			sameModel(hostRef, resolved.selection)
-				? `Effective: ${ref} (same as qi; extension defers)`
-				: `Effective: ${ref} (extension overrides qi)`,
+			`Effective: ${plan.provider}/${plan.modelId} [${describeSource(plan.source)}] ${auth.ok ? "auth ok" : `no auth (${auth.error})`}`,
 		);
-	} else if (resolved) {
-		lines.push(`Effective: ${refToString(resolved.selection)} (extension selection)`);
+		lines.push(
+			isScaleDownSummariser(plan.model)
+				? "Adapter: extension intercepts to shape the ScaleDown request (ADR-0009)."
+				: "Adapter: not needed; the extension makes the host compaction call.",
+		);
 	} else if (hostRef) {
-		lines.push(`Effective: ${hostRef} (qi built-in)`);
+		lines.push(`Effective: ${hostRef} (qi built-in compaction)`);
+		lines.push("Adapter: none; the host owns compaction (replayPrefix, host credentials).");
 	} else {
-		lines.push("Effective: session model (qi built-in)");
+		lines.push("Effective: session model (qi built-in compaction)");
 	}
+
+	lines.push(
+		"Note: qi caches settings per session; a change applies to running sessions after /reload or restart. New sessions use it immediately.",
+	);
 
 	notify(ctx, lines.join("\n"), level);
 }
@@ -406,15 +404,24 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 		notify(ctx, "Cannot test the summariser model while the agent is streaming.", "warning");
 		return;
 	}
-	const loaded = await loadSelection();
 	const hostRef = readHostCompactionModel(ctx);
-	const resolved = resolveCurrent(ctx, session, stateFields(loaded.state));
+	const plan = planSummariser({ registry: ctx.modelRegistry, session, hostRef });
 
-	const target = resolved
-		? { model: resolved.model, ref: refToString(resolved.selection), label: "extension selection" }
-		: hostRef
-			? { model: resolveHostModel(ctx, hostRef), ref: hostRef, label: "qi compaction model" }
-			: undefined;
+	const target =
+		plan.kind === "use"
+			? {
+					model: plan.model,
+					ref: `${plan.provider}/${plan.modelId}`,
+					label:
+						plan.source === "env"
+							? "QI_COMPACT_MODEL"
+							: plan.source === "fallback"
+								? "session-only fallback"
+								: "qi compaction model (adapter)",
+				}
+			: hostRef
+				? { model: resolveHostModel(ctx, hostRef), ref: hostRef, label: "qi compaction model" }
+				: undefined;
 
 	if (!target) {
 		notify(
@@ -433,6 +440,14 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	const started = Date.now();
 	const now = Date.now();
 	const scaleDown = isScaleDownSummariser(model);
+	if (scaleDown && scaleDownRoute(model) === "direct") {
+		notify(
+			ctx,
+			`${ref} is on ScaleDown's direct API, which rejects streaming requests; qi always streams compaction. The probe would fail with a bare 400. Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
+			"warning",
+		);
+		return;
+	}
 	let response: AssistantMessage;
 	try {
 		// ScaleDown accepts only a single user message, so its probe is plain text
@@ -526,7 +541,7 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	}
 	if (scaleDown) {
 		const raw = response.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-		const unwrapped = unwrapScaleDownSummary(raw);
+		const unwrapped = unwrapScaleDownSummary(raw, { allowPlainText: scaleDownRoute(model) === "gateway" });
 		if (!unwrapped.ok) {
 			notify(
 				ctx,
@@ -579,41 +594,23 @@ export async function handleCompactModelCommand(
 				case "list":
 					await openPicker(ctx, session, candidates, "");
 					return;
-				case "host": {
-					session.selection = undefined;
-					await clearSelection().catch((error: unknown) => {
-						notifyPersistFailureOnce(
-							ctx,
-							session,
-							`Could not clear the persisted selection: ${error instanceof Error ? error.message : String(error)}. It may return next session.`,
-						);
-					});
-					const hostRef = readHostCompactionModel(ctx);
-					notify(
-						ctx,
-						hostRef
-							? `Deferring to qi's compaction model: ${hostRef}`
-							: "No qi compaction model is set; qi will summarise with the session model.",
-						"info",
-					);
-					return;
-				}
+				case "host":
 				case "clear":
 				case "reset": {
 					session.selection = undefined;
-					await clearSelection().catch((error: unknown) => {
-						notifyPersistFailureOnce(
+					session.warnedOverride = false;
+					const cleared = await writeHostCompactionModel(ctx, undefined);
+					if (!cleared.ok) {
+						notify(
 							ctx,
-							session,
-							`Could not clear the persisted selection: ${error instanceof Error ? error.message : String(error)}. It may return next session.`,
+							`Could not clear qi's compaction model: ${cleared.error}. It may still apply until you change it in qi's settings.`,
+							"warning",
 						);
-					});
-					const hostRef = readHostCompactionModel(ctx);
+						return;
+					}
 					notify(
 						ctx,
-						hostRef
-							? `Compaction summariser cleared. qi's compaction model (${hostRef}) will now be used.`
-							: "Compaction summariser cleared. Compaction uses the session model.",
+						"qi's compaction model cleared. Compaction falls back to each session's own model (applies to all sessions; running sessions pick it up after /reload or restart).",
 						"info",
 					);
 					return;

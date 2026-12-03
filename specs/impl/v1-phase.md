@@ -37,6 +37,13 @@
 | W-31 | Response unwrapping with host file-op suffix preservation and fail-closed parsing | W-30 | R-SUMMODEL-027 | `test/scaledown.test.ts` |
 | W-32 | Route-aware output budget (direct 1000, gateway registry-advertised) and options sanitising | W-31 | R-SUMMODEL-026, R-SUMMODEL-029 | `test/scaledown.test.ts`, `test/candidates.test.ts` |
 | W-33 | Hook integration inside the flight: single host call, inner-length rejection, route-aware warnings, billing/request error classes | W-32 | R-SUMMODEL-027, R-SUMMODEL-028, R-SUMMODEL-029 | `test/summarise-scaledown.test.ts`, `test/errors.test.ts` |
+| W-34 | Documented `SettingsManager.setCompactionModel()` write path, flush/error detection, and global scope (G1) | W-33 | ADR-0010, R-SUMMODEL-030 | `test/host-setting.test.ts` |
+| W-35 | Single-argument precedence and interception rule: env/volatile fallback/adapter exception, always-abstain otherwise | W-34 | R-SUMMODEL-032, R-SUMMODEL-033 | `test/effective.test.ts`, `test/summarise-concurrency.test.ts` |
+| W-36 | `/compact-model` write-through, clear, status, and volatile write-failure fallback | W-35 | R-SUMMODEL-030 | `test/command.test.ts` |
+| W-37 | State v4 with merge-gated v3 selection import into qi settings, `.v3.bak`, retry on write failure | W-36 | R-SUMMODEL-031 | `test/config-migration-v4.test.ts`, `test/session-hydration.test.ts` |
+| W-38 | Docs: unified selection, precedence, scope, reload caveat, rollback; 0.9.0 | W-37 | ADR-0010 | review |
+| W-39 | Gateway plain-text unwrapping (OpenRouter/Kilo strip the ScaleDown envelope); direct route stays fail-closed | W-33 | R-SUMMODEL-027 (AC1b) | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
+| W-40 | Direct-route streaming incompatibility: one actionable warning naming the OpenRouter route, ref blocked for the session | W-39 | ADR-0009 addendum, R-SUMMODEL-028 | `test/summarise-scaledown.test.ts` |
 
 ## Verification strategy
 
@@ -54,12 +61,19 @@
 
 Remove the extension (`qi remove <source>`) and delete
 `<agentDir>/extensions/qi-compact-summariser/`. That directory also holds
-`state.json.v1.bak` and `state.json.v2.bak` (the original bytes kept by the lazy
-migrations) and any `state.json.corrupt-*` quarantined documents, so deleting it
-removes those artifacts too. State is written as v3 (ADR-0007, ADR-0008); a v3
-file is readable by this version only, and restoring a v1 or v2 backup restores
-the previous selection shape (with the optional proactive threshold absent). No
-qi settings are written, so nothing else needs reverting.
+`state.json.v1.bak`, `state.json.v2.bak`, and `state.json.v3.bak` (the original
+bytes kept by the lazy migrations) and any `state.json.corrupt-*` quarantined
+documents, so deleting it removes those artifacts too. State is written as v4
+(ADR-0007, ADR-0008, ADR-0010); a v4 file is readable by this version only, and
+restoring a v1/v2/v3 backup restores the previous selection shape (with the
+optional proactive threshold absent).
+
+Unifying selection means `/compact-model` writes one qi setting: the top-level
+`compactionModel` key in the **global** settings file
+(`<agentDir>/settings.json`, scope `global`). Rolling back past the v3 import
+must clear that key manually; otherwise the host would keep using the imported
+model (or the restored state would import again). Restoring a backup alone is
+not sufficient.
 
 ## Out of scope
 
@@ -74,6 +88,7 @@ qi settings are written, so nothing else needs reverting.
   `ModelSelectorComponent` without a terminal.
 - Modifying qi's `ModelSelectorComponent` or `model-search.ts`; this repository
  mirrors the two pure search functions and never edits the host.
-- Reading or writing qi's `compactionModel` setting. ADR 0005 reads it through the
-  exported `SettingsManager` for reconciliation, but writing qi settings remains
-  forbidden.
+- Writing any qi setting other than `compactionModel`. ADR 0010 authorizes
+ writing that one global key through `SettingsManager.setCompactionModel()`, and
+ only from a user action or the one-time v3 import; every other key stays
+ read-only.

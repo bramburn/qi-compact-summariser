@@ -6,17 +6,26 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const agentDir = mkdtempSync(join(tmpdir(), "qi-compact-summariser-cmd-"));
 const cwd = mkdtempSync(join(tmpdir(), "qi-compact-summariser-cmd-cwd-"));
 let hostCompactionModel: { provider: string; modelId: string } | undefined;
+let failWrites = false;
 
 vi.mock("@bramburn/qi-coding-agent", () => ({
 	compact: vi.fn(),
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
 	SettingsManager: {
-		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+		create: () => ({
+			getCompactionModel: () => hostCompactionModel,
+			setCompactionModel: (model: { provider: string; modelId: string } | undefined) => {
+				if (failWrites) throw new Error("disk full");
+				hostCompactionModel = model;
+			},
+			flush: async () => {},
+			drainErrors: () => [],
+		}),
 	},
 }));
 
-const { clearSelection, loadSelection, saveSelection } = await import("../src/config.ts");
+const { clearSelection } = await import("../src/config.ts");
 const { getArgumentCompletions, handleCompactModelCommand, openDrillDownPicker } = await import("../src/command.ts");
 const { buildSelectOptions, collectCandidates, filterCandidates, formatTokens, PICKER_VIEWPORT_ROWS } = await import(
 	"../src/candidates.ts"
@@ -34,6 +43,10 @@ const unauthenticatedModel = fakeModel("noauth-provider", "big-output", { maxTok
 const scaledownDirect = fakeModel("scaledown", "summarize-1", {
 	baseUrl: "https://api.scaledown.ai/v1",
 	maxTokens: 8_192,
+});
+const scaledownGateway = fakeModel("openrouter", "scaledown/summarize", {
+	baseUrl: "https://openrouter.ai/api/v1",
+	maxTokens: 4_000,
 });
 
 const allModels = [sessionModel, summariserModel, unauthenticatedModel];
@@ -96,9 +109,15 @@ function providerLabelFor(candidates: Candidate[], provider: string): string {
 
 beforeEach(async () => {
 	hostCompactionModel = undefined;
+	failWrites = false;
 	await clearSelection();
 	delete process.env.QI_COMPACT_MODEL;
 });
+
+/** Seed qi's persisted setting, the single source of truth (ADR-0010). */
+function seedHost(provider: string, modelId: string): void {
+	hostCompactionModel = { provider, modelId };
+}
 
 describe("/compact-model argument completions", () => {
 	it("offers subcommands for a bare prefix", () => {
@@ -133,127 +152,123 @@ describe("/compact-model argument completions", () => {
 });
 
 describe("/compact-model status", () => {
-	it("reports no selection", async () => {
-		const { context, session } = setup();
-		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
-		expect(context.notifications[0]?.message).toContain("none configured");
-	});
-
-	it("reports the persisted selection and its source", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+	it("reports no persisted setting", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
 		const message = context.notifications[0]?.message ?? "";
-		expect(message).toContain("cheap-provider/big-output");
-		expect(message).toContain("[state]");
+		expect(message).toContain("qi compaction model: none");
+		expect(message).toContain("Effective: session model (qi built-in compaction)");
+	});
+
+	it("reports a qi setting as host-owned for a non-adapter model", async () => {
+		seedHost("openai", "gpt-5");
+		const { context, session } = setup();
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const message = context.notifications[0]?.message ?? "";
+		expect(message).toContain("qi compaction model: openai/gpt-5");
+		expect(message).toContain("Effective: openai/gpt-5 (qi built-in compaction)");
+	});
+
+	it("reports the env source with auth", async () => {
+		process.env.QI_COMPACT_MODEL = "cheap-provider/big-output";
+		seedHost("openai", "gpt-5");
+		const { context, session } = setup();
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const message = context.notifications[0]?.message ?? "";
+		expect(message).toContain("[QI_COMPACT_MODEL]");
 		expect(message).toContain("auth ok");
 	});
 
-	it("reports the env source", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
-		process.env.QI_COMPACT_MODEL = "cheap-provider/big-output";
+	it("reports a volatile fallback as session-only", async () => {
+		seedHost("openai", "gpt-5");
 		const { context, session } = setup();
-		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
-		expect(context.notifications[0]?.message).toContain("[env]");
-	});
-
-	it("reports both arguments and names the winner", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
-		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
-		const { context, session } = setup();
+		session.selection = { provider: "cheap-provider", modelId: "big-output" };
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
 		const message = context.notifications[0]?.message ?? "";
-		expect(message).toContain("cheap-provider/big-output");
-		expect(message).toContain("qi compaction model: openai/gpt-5");
-		expect(message).toContain("extension overrides qi");
+		expect(message).toContain("Session-only fallback: cheap-provider/big-output");
+		expect(message).toContain("[session-only fallback (settings write failed)]");
 	});
 
-	it("reports agreement instead of an override", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
-		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
+	it("notes the per-session settings cache", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
-		expect(context.notifications[0]?.message).toContain("same as qi; extension defers");
-	});
-
-	it("reports qi's model when the extension has no selection", async () => {
-		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
-		const { context, session } = setup();
-		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
-		const message = context.notifications[0]?.message ?? "";
-		expect(message).toContain("none configured");
-		expect(message).toContain("Effective: openai/gpt-5 (qi built-in)");
+		expect(context.notifications[0]?.message).toContain("after /reload or restart");
 	});
 });
 
-describe("/compact-model clear", () => {
-	it("drops the persisted selection", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+describe("/compact-model clear and host", () => {
+	it("clears the qi setting", async () => {
+		seedHost("cheap-provider", "big-output");
 		const { context, session } = setup();
 		await handleCompactModelCommand("clear", context.ctx as ExtensionCommandContext, session);
-		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
-		expect(context.notifications[0]?.message).toContain("session model");
+		expect(hostCompactionModel).toBeUndefined();
+		expect(context.notifications[0]?.message).toContain("cleared");
 	});
 
 	it("accepts reset as an alias", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+		seedHost("cheap-provider", "big-output");
 		const { context, session } = setup();
 		await handleCompactModelCommand("reset", context.ctx as ExtensionCommandContext, session);
-		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
+		expect(hostCompactionModel).toBeUndefined();
 	});
-});
 
-describe("/compact-model host", () => {
-	it("clears both selections and defers to qi's compaction model", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
-		hostCompactionModel = { provider: "openai", modelId: "gpt-5" };
+	it("host is an alias and clears a volatile fallback too", async () => {
+		seedHost("openai", "gpt-5");
 		const { context, session } = setup();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
-
+		session.selection = { provider: "cheap-provider", modelId: "big-output" };
 		await handleCompactModelCommand("host", context.ctx as ExtensionCommandContext, session);
-
 		expect(session.selection).toBeUndefined();
-		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
-		expect(context.notifications[0]?.message).toContain("Deferring to qi's compaction model: openai/gpt-5");
+		expect(hostCompactionModel).toBeUndefined();
+		expect(context.notifications[0]?.message).toContain("each session's own model");
 	});
 
-	it("says the session model is used when qi has no setting", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+	it("warns when the clear write fails", async () => {
+		seedHost("cheap-provider", "big-output");
+		failWrites = true;
 		const { context, session } = setup();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
-
-		await handleCompactModelCommand("host", context.ctx as ExtensionCommandContext, session);
-
-		expect(context.notifications[0]?.message).toContain("No qi compaction model is set");
+		await handleCompactModelCommand("clear", context.ctx as ExtensionCommandContext, session);
+		expect(context.notifications[0]?.type).toBe("warning");
+		expect(context.notifications[0]?.message).toContain("disk full");
 	});
 });
 
 describe("/compact-model <query>", () => {
-	it("selects a unique match and persists it", async () => {
+	it("selects a unique match and writes qi settings", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("cheap-provider/big-output", context.ctx as ExtensionCommandContext, session);
+		expect(hostCompactionModel).toEqual({ provider: "cheap-provider", modelId: "big-output" });
+		expect(session.selection).toBeUndefined();
+		expect(context.notifications[0]?.message).toContain("in qi settings (global)");
+	});
+
+	it("falls back to a volatile selection when the write fails", async () => {
+		failWrites = true;
+		const { context, session } = setup();
+		await handleCompactModelCommand("cheap-provider/big-output", context.ctx as ExtensionCommandContext, session);
+		expect(hostCompactionModel).toBeUndefined();
 		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
-		expect((await loadSelection()).state.selection?.provider ?? null).toBe("cheap-provider");
+		expect(context.notifications[0]?.type).toBe("warning");
+		expect(context.notifications[0]?.message).toContain("for this session only");
 	});
 
 	it("refuses to select a model without auth", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("noauth-provider/big-output", context.ctx as ExtensionCommandContext, session);
 		expect(session.selection).toBeUndefined();
-		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
+		expect(hostCompactionModel).toBeUndefined();
 		expect(context.notifications[0]?.type).toBe("warning");
 		expect(context.notifications[0]?.message).toContain("No API key found");
 	});
 
 	it("clears instead of pinning when the session model is chosen", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+		seedHost("cheap-provider", "big-output");
 		const { context, session } = setup();
 		await handleCompactModelCommand(
 			"session-provider/session-model",
 			context.ctx as ExtensionCommandContext,
 			session,
 		);
-		expect((await loadSelection()).state.selection?.provider ?? null).toBeNull();
+		expect(hostCompactionModel).toBeUndefined();
 		expect(context.notifications[0]?.message).toContain("is the session model");
 	});
 
@@ -283,7 +298,7 @@ describe("/compact-model picker", () => {
 		expect(component).toBeDefined();
 		component!.handleInput("\r");
 		await run;
-		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
+		expect(hostCompactionModel).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 	});
 
 	it("lists candidates largest output budget first", async () => {
@@ -326,7 +341,7 @@ describe("/compact-model picker", () => {
 
 		await handleCompactModelCommand("", context.ctx as ExtensionCommandContext, session);
 
-		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
+		expect(hostCompactionModel).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 	});
 
 	it("passes a typed query's ranked matches to the picker", async () => {
@@ -373,7 +388,7 @@ describe("/compact-model drill-down fallback", () => {
 		const providerOptions = context.selections[0] ?? [];
 		expect(providerOptions).toContain(providerLabelFor(candidates, "b"));
 		expect(providerOptions[0]).toContain("model(s), up to out");
-		expect(session.selection).toEqual({ provider: "b", modelId: group[0]!.modelId });
+		expect(hostCompactionModel).toEqual({ provider: "b", modelId: group[0]!.modelId });
 	});
 
 	it("pages a provider group larger than one viewport", async () => {
@@ -393,7 +408,7 @@ describe("/compact-model drill-down fallback", () => {
 		await openDrillDownPicker(context.ctx as ExtensionCommandContext, session, candidates);
 
 		expect(context.selections[1]?.length).toBe(pageCount);
-		expect(session.selection).toEqual({ provider: "solo", modelId: slice[0]!.modelId });
+		expect(hostCompactionModel).toEqual({ provider: "solo", modelId: slice[0]!.modelId });
 	});
 
 	it("cancel at either step leaves the persisted selection untouched", async () => {
@@ -462,7 +477,7 @@ describe("/compact-model test", () => {
 	});
 
 	it("reports a successful probe and does not persist anything", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+		seedHost(summariserModel.provider, summariserModel.id);
 		const { context, session } = setup();
 		const complete = vi.fn().mockResolvedValue({
 			stopReason: "stop",
@@ -475,11 +490,11 @@ describe("/compact-model test", () => {
 
 		expect(complete).toHaveBeenCalledTimes(1);
 		expect(context.notifications[0]?.message).toContain("responded in");
-		expect((await loadSelection()).state.selection?.provider ?? null).toBe("cheap-provider");
+		expect(hostCompactionModel).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 	});
 
 	it("reports a truncated probe as a warning", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+		seedHost(summariserModel.provider, summariserModel.id);
 		const { context, session } = setup();
 		const complete = vi.fn().mockResolvedValue({ stopReason: "length", content: [], usage: undefined });
 		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
@@ -492,13 +507,12 @@ describe("/compact-model test", () => {
 });
 
 describe("/compact-model test on ScaleDown", () => {
-	it("probes with a plain user message, unwraps the envelope, and reports the route budget", async () => {
-		await saveSelection(scaledownDirect.provider, scaledownDirect.id);
-		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
-		const envelope = JSON.stringify({ summary: "one sentence summary", finish_reason: "stop" });
+	it("probes the gateway route with a plain user message and accepts plain text", async () => {
+		seedHost(scaledownGateway.provider, scaledownGateway.id);
+		const { context, session } = setupWithModels([sessionModel, scaledownGateway]);
 		const complete = vi.fn().mockResolvedValue({
 			stopReason: "stop",
-			content: [{ type: "text", text: envelope }],
+			content: [{ type: "text", text: "## Goal\n\nFix the test." }],
 			usage: { input: 10, output: 3 },
 		});
 		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
@@ -506,31 +520,29 @@ describe("/compact-model test on ScaleDown", () => {
 		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
 
 		const [model, request, options] = complete.mock.calls[0]!;
-		expect(model).toBe(scaledownDirect);
-		expect(options.maxTokens).toBeLessThanOrEqual(1000);
+		expect(model).toBe(scaledownGateway);
+		expect(options.maxTokens).toBeLessThanOrEqual(4_000);
 		const messages = (request as { messages: unknown[] }).messages;
 		expect(messages).toHaveLength(1);
 		expect(messages[0]).toMatchObject({ role: "user" });
 		expect(JSON.stringify(messages)).not.toContain("toolResult");
 		const notice = context.notifications[0]?.message ?? "";
-		expect(notice).toContain("direct route");
-		expect(notice).toContain("budget 1000");
-		expect(notice).toContain("summary 20 chars");
+		expect(notice).toContain("gateway route");
+		expect(notice).toContain("budget 4000");
+		expect(notice).toContain("summary 22 chars");
 	});
 
-	it("warns when the ScaleDown envelope is malformed", async () => {
-		await saveSelection(scaledownDirect.provider, scaledownDirect.id);
+	it("refuses to probe the direct route and names the OpenRouter remedy", async () => {
+		seedHost(scaledownDirect.provider, scaledownDirect.id);
 		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
-		const complete = vi.fn().mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "not json" }],
-			usage: { input: 1, output: 1 },
-		});
+		const complete = vi.fn();
 		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
 
 		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
+		expect(complete).not.toHaveBeenCalled();
 		expect(context.notifications[0]?.type).toBe("warning");
-		expect(context.notifications[0]?.message).toContain("envelope was malformed");
+		expect(context.notifications[0]?.message).toContain("rejects streaming");
+		expect(context.notifications[0]?.message).toContain("openrouter/scaledown/summarize");
 	});
 });
 

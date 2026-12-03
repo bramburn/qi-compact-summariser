@@ -12,12 +12,19 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
 	SettingsManager: {
-		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+		create: () => ({
+			getCompactionModel: () => hostCompactionModel,
+			setCompactionModel: (model: { provider: string; modelId: string } | undefined) => {
+				hostCompactionModel = model;
+			},
+			flush: async () => {},
+			drainErrors: () => [],
+		}),
 	},
 }));
 
 const { compact } = await import("@bramburn/qi-coding-agent");
-const { clearSelection, saveSelection } = await import("../src/config.ts");
+const { clearSelection } = await import("../src/config.ts");
 const { handleSessionBeforeCompact } = await import("../src/summarise.ts");
 const { createSummariserSession } = await import("../src/session.ts");
 
@@ -103,7 +110,7 @@ beforeEach(async () => {
 
 describe("ScaleDown request shaping", () => {
 	it("sends one plain user message and clamps the direct route to 1000 tokens", async () => {
-		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
 
@@ -130,7 +137,7 @@ describe("ScaleDown request shaping", () => {
 	});
 
 	it("keeps the registry-advertised gateway budget instead of clamping to 1000", async () => {
-		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
 		await handleSessionBeforeCompact(
@@ -150,7 +157,7 @@ describe("ScaleDown request shaping", () => {
 		});
 		const fake = fakeRegistry({ models: [sessionModel, largeGateway] });
 		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
-		await saveSelection(largeGateway.provider, largeGateway.id);
+		hostCompactionModel = { provider: largeGateway.provider, modelId: largeGateway.id };
 		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
 		await handleSessionBeforeCompact(
 			fakeCompactEvent({ preparation: { ...preparation() } as never }),
@@ -163,7 +170,7 @@ describe("ScaleDown request shaping", () => {
 	});
 
 	it("abstains before any call when flattening produces no text", async () => {
-		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		const result = await handleSessionBeforeCompact(
 			fakeCompactEvent({ preparation: { ...preparation(), messagesToSummarize: [] } as never }),
@@ -178,7 +185,7 @@ describe("ScaleDown request shaping", () => {
 
 describe("ScaleDown response validation", () => {
 	it("returns the parsed summary plus the host file-operation suffix", async () => {
-		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
 		const suffix = "\n\n<read-files>\nsrc/a.ts\n</read-files>";
 		compactMock.mockResolvedValueOnce(fakeCompactionResult(`${ENVELOPE}${suffix}`));
@@ -193,7 +200,7 @@ describe("ScaleDown response validation", () => {
 	});
 
 	it("rejects inner finish_reason length with one warning, even when the outer reason is stop", async () => {
-		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(
 			fakeCompactionResult(JSON.stringify({ summary: "partial", finish_reason: "length" })),
@@ -211,7 +218,7 @@ describe("ScaleDown response validation", () => {
 	});
 
 	it("rejects inner length on the gateway route and names the advertised cap", async () => {
-		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(
 			fakeCompactionResult(JSON.stringify({ summary: "partial", finish_reason: "length" })),
@@ -228,7 +235,7 @@ describe("ScaleDown response validation", () => {
 	});
 
 	it("stays silent for an aborted compaction even when the envelope would be rejected", async () => {
-		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		const controller = new AbortController();
 		controller.abort();
@@ -244,8 +251,21 @@ describe("ScaleDown response validation", () => {
 		expect(context.notifications).toHaveLength(0);
 	});
 
-	it("fails closed on malformed content", async () => {
-		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+	it("accepts the gateway's plain-text summary (OpenRouter strips the envelope)", async () => {
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("## Goal\n\nFix the test.\n\n## Progress\n\n- done"));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result?.compaction?.summary).toContain("Fix the test.");
+		expect(context.notifications).toHaveLength(0);
+	});
+
+	it("fails closed on malformed content from the direct API", async () => {
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(fakeCompactionResult("not the documented envelope"));
 		const result = await handleSessionBeforeCompact(
@@ -260,7 +280,7 @@ describe("ScaleDown response validation", () => {
 
 describe("ScaleDown error mapping", () => {
 	it("maps 402 to one credits warning", async () => {
-		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockRejectedValueOnce(new Error('402: {"message":"Insufficient credits"}'));
 		const result = await handleSessionBeforeCompact(
@@ -274,8 +294,37 @@ describe("ScaleDown error mapping", () => {
 		expect(warnings[0]?.message).toContain("insufficient credits");
 	});
 
+	it("explains the direct-API streaming rejection once and blocks the ref", async () => {
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 400 status code (no body)"));
+		const session = createSummariserSession();
+		expect(
+			await handleSessionBeforeCompact(
+				fakeCompactEvent({ preparation: { ...preparation() } as never }),
+				context.ctx,
+				session,
+			),
+		).toBeUndefined();
+		expect(session.capabilityBlockedRefs.has(`${directScaleDown.provider}/${directScaleDown.id}`)).toBe(true);
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("streaming");
+		expect(warnings[0]?.message).toContain("openrouter/scaledown/summarize");
+
+		// Blocked ref abstains silently from then on.
+		expect(
+			await handleSessionBeforeCompact(
+				fakeCompactEvent({ preparation: { ...preparation() } as never }),
+				context.ctx,
+				session,
+			),
+		).toBeUndefined();
+		expect(compactMock).toHaveBeenCalledTimes(1);
+	});
+
 	it("maps 422 to one malformed-request warning", async () => {
-		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockRejectedValueOnce(new Error("422: malformed request body"));
 		const result = await handleSessionBeforeCompact(
@@ -292,11 +341,14 @@ describe("ScaleDown error mapping", () => {
 
 describe("non-adapter path", () => {
 	it("passes the original preparation, model, thinking, and budget through unchanged", async () => {
-		await saveSelection(ordinaryModel.provider, ordinaryModel.id);
 		const { context } = setup();
+		const session = createSummariserSession();
+		// A non-adapter qi setting is host-owned (ADR-0010); the volatile fallback
+		// path still passes ordinary models through unchanged.
+		session.selection = { provider: ordinaryModel.provider, modelId: ordinaryModel.id };
 		const event = fakeCompactEvent({ preparation: { ...preparation() } as never });
 		compactMock.mockResolvedValueOnce(fakeCompactionResult("plain summary"));
-		const result = await handleSessionBeforeCompact(event, context.ctx, createSummariserSession());
+		const result = await handleSessionBeforeCompact(event, context.ctx, session);
 
 		expect(result?.compaction?.summary).toBe("plain summary");
 		const [prep, model, apiKey, headers, custom, signal, thinking, streamFn, , , , replayPrefix, summaryMax] =

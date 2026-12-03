@@ -74,7 +74,8 @@
 				"ADR-0006",
 				"ADR-0007",
 				"ADR-0008",
-				"ADR-0009"
+				"ADR-0009",
+				"ADR-0010"
 			]
 		},
 		{
@@ -89,6 +90,13 @@
 			"type": "adr",
 			"path": "specs/adr/0009-scaledown-adapter.md",
 			"title": "ScaleDown summariser adapter with route-aware output budgets",
+			"status": "accepted"
+		},
+		{
+			"id": "ADR-0010",
+			"type": "adr",
+			"path": "specs/adr/0010-unify-compaction-model.md",
+			"title": "Unify compaction-model selection under qi's compactionModel setting",
 			"status": "accepted"
 		}
 	]

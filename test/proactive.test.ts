@@ -22,7 +22,6 @@ const summariserModel = fakeModel("cheap-provider", "big-output", { maxTokens: 6
 
 function deps(overrides: Partial<ProactiveDeps> = {}): ProactiveDeps {
 	return {
-		loadSelection: async () => ({ state: { selection: null } }),
 		readHostCompactionModel: () => undefined,
 		env: {},
 		...overrides,
@@ -114,8 +113,8 @@ describe("handleTurnEnd", () => {
 		expect(h.session.proactiveNotifiedAt).toBeUndefined();
 	});
 
-	it("is inert when deferring to qi's compaction model", async () => {
-		const h = harness();
+	it("is inert for a non-adapter qi compaction model", async () => {
+		const h = harness(false);
 		await handleTurnEnd(
 			h.ctx,
 			h.session,
