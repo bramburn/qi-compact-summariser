@@ -210,6 +210,16 @@ describe("/compact-model status", () => {
 		expect(context.notifications[0]?.message ?? "").not.toContain("chunk window");
 	});
 
+	it("warns when qi's setting holds the unsupported direct route", async () => {
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+		seedHost(scaledownDirect.provider, scaledownDirect.id);
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const notification = context.notifications[0];
+		expect(notification?.type).toBe("warning");
+		expect(notification?.message ?? "").toContain("rejects streaming");
+		expect(notification?.message ?? "").toContain("openrouter/scaledown/summarize");
+	});
+
 	it("notes the per-session settings cache", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
@@ -260,6 +270,17 @@ describe("/compact-model <query>", () => {
 		expect(hostCompactionModel).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 		expect(session.selection).toBeUndefined();
 		expect(context.notifications[0]?.message).toContain("in qi settings (global)");
+	});
+
+	it("refuses to persist the ScaleDown direct route and names the gateway", async () => {
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect, scaledownGateway]);
+		await handleCompactModelCommand("scaledown/summarize-1", context.ctx as ExtensionCommandContext, session);
+		expect(hostCompactionModel).toBeUndefined();
+		expect(session.selection).toBeUndefined();
+		expect(context.notifications[0]?.type).toBe("warning");
+		expect(context.notifications[0]?.message).toContain("rejects streaming");
+		expect(context.notifications[0]?.message).toContain("openrouter/scaledown/summarize");
+		expect(context.notifications[0]?.message).toContain("settings were not changed");
 	});
 
 	it("falls back to a volatile selection when the write fails", async () => {

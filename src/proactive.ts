@@ -19,6 +19,7 @@ import { debugLog } from "./debug.ts";
 import { planSummariser } from "./effective.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlight } from "./inflight.ts";
+import { isUnsupportedScaleDownDirect } from "./providers/scaledown.ts";
 import type { SummariserSession } from "./session.ts";
 
 export const DEFAULT_THRESHOLD = 0.75;
@@ -116,6 +117,8 @@ export async function handleTurnEnd(
 			hostRef: deps.readHostCompactionModel(ctx),
 		});
 		if (plan.kind !== "use") return;
+		// The direct route cannot stream on qi, so never trigger compaction for it.
+		if (isUnsupportedScaleDownDirect(plan.model)) return;
 
 		const ref = `${plan.provider}/${plan.modelId}`;
 		if (session.capabilityBlockedRefs.has(ref)) return;

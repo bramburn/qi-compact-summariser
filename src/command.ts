@@ -30,6 +30,7 @@ import { readHostCompactionModel, writeHostCompactionModel } from "./host-settin
 import { ModelPickerComponent } from "./picker.ts";
 import {
 	isScaleDownSummariser,
+	isUnsupportedScaleDownDirect,
 	resolveScaleDownBudget,
 	resolveScaleDownGatewayChunkTokens,
 	scaleDownRoute,
@@ -292,6 +293,16 @@ async function pickWithinGroup(
 	await pickWithinGroup(ctx, session, slice);
 }
 
+function findScaleDownGatewayRef(ctx: ExtensionContext, session: SummariserSession): string | undefined {
+	for (const candidate of session.candidates) {
+		const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
+		if (model && isScaleDownSummariser(model) && !isUnsupportedScaleDownDirect(model)) {
+			return `${model.provider}/${model.id}`;
+		}
+	}
+	return undefined;
+}
+
 async function selectCandidate(ctx: ExtensionContext, session: SummariserSession, candidate: Candidate): Promise<void> {
 	const ref = `${candidate.provider}/${candidate.modelId}`;
 	const current = ctx.model;
@@ -314,6 +325,18 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 	const model = ctx.modelRegistry.find(candidate.provider, candidate.modelId);
 	if (!model) {
 		notify(ctx, `Model ${ref} is no longer in the registry.`, "warning");
+		return;
+	}
+
+	// The direct API cannot stream, and qi always streams compaction (W-40), so
+	// persisting it would only break overflow recovery (ADR-0011).
+	if (isUnsupportedScaleDownDirect(model)) {
+		const suggestion = findScaleDownGatewayRef(ctx, session) ?? "openrouter/scaledown/summarize";
+		notify(
+			ctx,
+			`Cannot set ${ref}: ScaleDown's direct API rejects streaming requests, and qi always streams compaction (fails with HTTP 400). Use ${suggestion} or another model; qi settings were not changed.`,
+			"warning",
+		);
 		return;
 	}
 
@@ -368,6 +391,15 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 	let level: "info" | "warning" = "info";
 
 	lines.push(`qi compaction model: ${hostRef ?? "none"} (persisted, global)`);
+	if (hostRef) {
+		const hostModel = resolveHostModel(ctx, hostRef);
+		if (hostModel && isUnsupportedScaleDownDirect(hostModel)) {
+			level = "warning";
+			lines.push(
+				"Warning: this ScaleDown model is on the direct API, which rejects streaming; compaction will use the session model instead. Prefer /compact-model openrouter/scaledown/summarize, or /compact-model clear.",
+			);
+		}
+	}
 	if (envRaw) {
 		lines.push(`Environment override: ${envRaw}${envResolved ? "" : " (unresolvable)"}`);
 	}

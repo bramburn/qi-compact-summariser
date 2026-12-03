@@ -175,3 +175,17 @@ describe("summaryBudget", () => {
 		expect(summaryBudget(fakeModel("a", "big", { maxTokens: 64_000 }), { summaryMaxTokens: 2_048 })).toBe(2_048);
 	});
 });
+
+describe("ScaleDown candidate annotation", () => {
+	it("marks the direct route as streaming unsupported", () => {
+		const fake = fakeRegistry({
+			models: [
+				fakeModel("scaledown", "summarize", { baseUrl: "https://api.scaledown.ai/v1" }),
+				fakeModel("openrouter", "scaledown/summarize", { baseUrl: "https://openrouter.ai/api/v1" }),
+			],
+		});
+		const byRef = new Map(collectCandidates(fake.registry).map((candidate) => [candidate.ref, candidate]));
+		expect(byRef.get("scaledown/summarize")?.detail).toContain("streaming unsupported");
+		expect(byRef.get("openrouter/scaledown/summarize")?.detail).not.toContain("streaming unsupported");
+	});
+});
