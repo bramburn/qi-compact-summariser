@@ -244,7 +244,9 @@ for ScaleDown), then select it:
 Because the request is flattened to one message, the host does not map-reduce
 it: a very long transcript is either summarised in one call or fails with a
 warning. That is deliberate - it guarantees exactly one envelope whose inner
-truncation can be validated.
+truncation can be validated. For long sessions, prefer the OpenRouter route
+(4000 tokens) or a big-budget model; the direct 1000-token route is best for
+short sessions.
 
 ### Trade-off
 

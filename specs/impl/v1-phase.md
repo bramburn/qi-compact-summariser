@@ -28,6 +28,15 @@
 | W-22 | Write-through selection persistence and `session_start` hydration, with one persist-failure warning per session | W-21 | ADR-0007 | `test/session-hydration.test.ts`, `test/command-persist-failure.test.ts`, `test/command.test.ts` |
 | W-23 | `scripts/migrate-state.ts` and `bun run migrate-state`, merge-gated | W-21 | ADR-0007 | manual run against a temp fixture; real run only after merge |
 | W-24 | Docs: ADR-0007, README persistence section, CHANGELOG | W-20, W-21, W-22, W-23 | ADR-0007 | review |
+| W-25 | Error taxonomy (`src/errors.ts`): abort/transient/capability/length with ordering pinned to the incident trace | W-24 | R-SUMMODEL-021, R-SUMMODEL-024 | `test/errors.test.ts` |
+| W-26 | Flight recoverability: `ownerSignal`, `kind`, abort-aware `awaitFlight`, bounded `dropDeadFlight`, kind-aware coalescing, leak-proof lifecycle | W-25 | R-SUMMODEL-025 | `test/inflight.test.ts`, `test/summarise-concurrency.test.ts` |
+| W-27 | Capability abstention: per-session blocked refs, one actionable warning, qi-setting advisory, tool-laden `/compact-model test` probe | W-26 | R-SUMMODEL-024 | `test/summarise-capability.test.ts`, `test/command.test.ts` |
+| W-28 | Proactive threshold watcher and turn gate (`src/proactive.ts`, `turn_end`/`turn_start`) with bounded wait and inert paths | W-27 | R-SUMMODEL-022, R-SUMMODEL-023 | `test/proactive.test.ts` |
+| W-29 | State v3 with optional `proactiveThreshold`, lazy v2 to v3 migration and merge-gated explicit migration | W-28 | ADR-0007, ADR-0008 | `test/config-migration-v3.test.ts`, `test/config.test.ts` |
+| W-30 | ScaleDown adapter detection, route classification, transcript flattening, request shaping | W-29 | R-SUMMODEL-026 | `test/scaledown.test.ts` |
+| W-31 | Response unwrapping with host file-op suffix preservation and fail-closed parsing | W-30 | R-SUMMODEL-027 | `test/scaledown.test.ts` |
+| W-32 | Route-aware output budget (direct 1000, gateway registry-advertised) and options sanitising | W-31 | R-SUMMODEL-026, R-SUMMODEL-029 | `test/scaledown.test.ts`, `test/candidates.test.ts` |
+| W-33 | Hook integration inside the flight: single host call, inner-length rejection, route-aware warnings, billing/request error classes | W-32 | R-SUMMODEL-027, R-SUMMODEL-028, R-SUMMODEL-029 | `test/summarise-scaledown.test.ts`, `test/errors.test.ts` |
 
 ## Verification strategy
 
@@ -45,11 +54,12 @@
 
 Remove the extension (`qi remove <source>`) and delete
 `<agentDir>/extensions/qi-compact-summariser/`. That directory also holds
-`state.json.v1.bak` (the original v1 bytes kept by the lazy migration) and any
-`state.json.corrupt-*` quarantined documents, so deleting it removes those
-artifacts too. A `state.json` written as v2 is readable by this version only;
-the `.v1.bak` copy is what allows restoring the previous selection shape. No qi
-settings are written, so nothing else needs reverting.
+`state.json.v1.bak` and `state.json.v2.bak` (the original bytes kept by the lazy
+migrations) and any `state.json.corrupt-*` quarantined documents, so deleting it
+removes those artifacts too. State is written as v3 (ADR-0007, ADR-0008); a v3
+file is readable by this version only, and restoring a v1 or v2 backup restores
+the previous selection shape (with the optional proactive threshold absent). No
+qi settings are written, so nothing else needs reverting.
 
 ## Out of scope
 
@@ -67,12 +77,3 @@ settings are written, so nothing else needs reverting.
 - Reading or writing qi's `compactionModel` setting. ADR 0005 reads it through the
   exported `SettingsManager` for reconciliation, but writing qi settings remains
   forbidden.
-| W-25 | Error taxonomy (`src/errors.ts`): abort/transient/capability/length with ordering pinned to the incident trace | W-24 | R-SUMMODEL-021, R-SUMMODEL-024 | `test/errors.test.ts` |
-| W-26 | Flight recoverability: `ownerSignal`, `kind`, abort-aware `awaitFlight`, bounded `dropDeadFlight`, kind-aware coalescing, leak-proof lifecycle | W-25 | R-SUMMODEL-025 | `test/inflight.test.ts`, `test/summarise-concurrency.test.ts` |
-| W-27 | Capability abstention: per-session blocked refs, one actionable warning, qi-setting advisory, tool-laden `/compact-model test` probe | W-26 | R-SUMMODEL-024 | `test/summarise-capability.test.ts`, `test/command.test.ts` |
-| W-28 | Proactive threshold watcher and turn gate (`src/proactive.ts`, `turn_end`/`turn_start`) with bounded wait and inert paths | W-27 | R-SUMMODEL-022, R-SUMMODEL-023 | `test/proactive.test.ts` |
-| W-29 | State v3 with optional `proactiveThreshold`, lazy v2 to v3 migration and merge-gated explicit migration | W-28 | ADR-0007, ADR-0008 | `test/config-migration-v3.test.ts`, `test/config.test.ts` |
-| W-30 | ScaleDown adapter detection, route classification, transcript flattening, request shaping | W-29 | R-SUMMODEL-026 | `test/scaledown.test.ts` |
-| W-31 | Response unwrapping with host file-op suffix preservation and fail-closed parsing | W-30 | R-SUMMODEL-027 | `test/scaledown.test.ts` |
-| W-32 | Route-aware output budget (direct 1000, gateway registry-advertised) and options sanitising | W-31 | R-SUMMODEL-026, R-SUMMODEL-029 | `test/scaledown.test.ts`, `test/candidates.test.ts` |
-| W-33 | Hook integration inside the flight: single host call, inner-length rejection, route-aware warnings, billing/request error classes | W-32 | R-SUMMODEL-027, R-SUMMODEL-028, R-SUMMODEL-029 | `test/summarise-scaledown.test.ts`, `test/errors.test.ts` |
