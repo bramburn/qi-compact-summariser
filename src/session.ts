@@ -32,10 +32,20 @@ export interface SummariserSession {
 	reportedMigration?: boolean;
 	/** In-flight extension compaction, if any (R-SUMMODEL-019, ADR-0006). */
 	flight?: CompactionFlight;
+	/**
+	 * Summariser refs that rejected tool messages with a permanent 4xx
+	 * (R-SUMMODEL-024). The extension abstains for these for the rest of the
+	 * session so qi's built-in compaction can recover.
+	 */
+	capabilityBlockedRefs: Set<string>;
+	/** Actionable capability warning already shown in this session. */
+	warnedCapability?: boolean;
+	/** qi-compactionModel capability advisory already shown in this session. */
+	warnedHostCapability?: boolean;
 }
 
 export function createSummariserSession(): SummariserSession {
-	return { candidates: [], warnedRefs: new Set() };
+	return { candidates: [], warnedRefs: new Set(), capabilityBlockedRefs: new Set() };
 }
 
 function describeError(error: unknown): string {
