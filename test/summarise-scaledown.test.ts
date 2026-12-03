@@ -227,6 +227,23 @@ describe("ScaleDown response validation", () => {
 		expect(warnings[0]?.message).toContain("advertised 4000");
 	});
 
+	it("stays silent for an aborted compaction even when the envelope would be rejected", async () => {
+		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		const { context } = setup();
+		const controller = new AbortController();
+		controller.abort();
+		compactMock.mockResolvedValueOnce(
+			fakeCompactionResult(JSON.stringify({ summary: "partial", finish_reason: "length" })),
+		);
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never, signal: controller.signal }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		expect(context.notifications).toHaveLength(0);
+	});
+
 	it("fails closed on malformed content", async () => {
 		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
 		const { context } = setup();

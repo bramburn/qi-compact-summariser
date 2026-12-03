@@ -328,8 +328,10 @@ export async function handleSessionBeforeCompact(
 			false, // replayPrefix: not resolvable from an extension; see README
 			callSummaryMaxTokens,
 		);
+		// Aborts are silent (R-SUMMODEL-009): do not validate or warn for a
+		// superseded compaction whose result will be discarded below.
 		const accepted =
-			scaleDown && scaleDownBudget !== undefined && scaleDownRouteKind !== undefined
+			scaleDown && !event.signal.aborted && scaleDownBudget !== undefined && scaleDownRouteKind !== undefined
 				? acceptScaleDownResult(result, ctx, ref, scaleDownRouteKind, scaleDownBudget)
 				: result;
 		resolveFlight(accepted);
