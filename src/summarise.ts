@@ -76,12 +76,18 @@ function sanitizeHeaders(headers: ProviderHeaders | undefined): Record<string, s
  * Fails closed: a malformed or inner-length result is never returned to the
  * host, so R-SUMMODEL-007 holds even when the outer finish reason is "stop".
  */
+interface SpanContext {
+	span: string;
+	recovery: string;
+}
+
 function acceptScaleDownResult(
 	result: CompactionResult,
 	ctx: ExtensionContext,
 	ref: string,
 	route: ScaleDownRoute,
 	budget: number,
+	span?: SpanContext,
 ): CompactionResult | undefined {
 	const unwrapped = unwrapScaleDownSummary(result.summary, { allowPlainText: route === "gateway" });
 	if (!unwrapped.ok) {
@@ -92,10 +98,11 @@ function acceptScaleDownResult(
 		return undefined;
 	}
 	if (unwrapped.truncated) {
-		const warning =
+		const base =
 			route === "direct"
 				? `ScaleDown summary hit the 1000-token direct-API cap and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction. A higher limit is available from ScaleDown (neal@scaledown.ai), or select the OpenRouter route via /compact-model.`
 				: `ScaleDown summary hit this route's output cap (advertised ${budget} tokens; the upstream may cap lower) and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction.`;
+		const warning = span ? `${base} The failed request covered ${span.span}.${span.recovery}` : base;
 		ctx.ui.notify(warning, "warning");
 		return undefined;
 	}
@@ -216,6 +223,7 @@ export async function handleSessionBeforeCompact(
 	let callSummaryMaxTokens = settings.summaryMaxTokens;
 	let scaleDownBudget: number | undefined;
 	let scaleDownRouteKind: ScaleDownRoute | undefined;
+	let gatewayChunkWindow: number | undefined;
 	if (scaleDown) {
 		scaleDownBudget = resolveScaleDownBudget(model);
 		scaleDownRouteKind = scaleDownRoute(model);
@@ -234,8 +242,9 @@ export async function handleSessionBeforeCompact(
 			}
 			callPreparation = shapePreparationForGateway(event.preparation, gatewayHistory, gatewayPrefix);
 			callModel = shapeGatewayModel(callModel);
+			gatewayChunkWindow = resolveGatewayChunkWindow(model);
 			debugLog(
-				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gatewayHistory.length} chunkWindow=${resolveGatewayChunkWindow(model)}`,
+				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gatewayHistory.length} chunkWindow=${gatewayChunkWindow}`,
 			);
 		} else {
 			const flattened = flattenTranscript([
@@ -250,6 +259,20 @@ export async function handleSessionBeforeCompact(
 			debugLog(`hook: scaledown route=direct budget=${scaleDownBudget}`);
 		}
 	}
+
+	// Span diagnostics (ADR-0009 addendum 2, W-42): tell the user how large the
+	// failed request was, why the gateway chunks it, and how to unstick a session
+	// that has never persisted a summary (failed compactions never shrink the span).
+	const spanMessages =
+		(event.preparation.messagesToSummarize?.length ?? 0) + (event.preparation.turnPrefixMessages?.length ?? 0);
+	const span: SpanContext = {
+		span: `${spanMessages} messages / ${event.preparation.tokensBefore ?? 0} tokens${
+			gatewayChunkWindow !== undefined ? `, gateway chunks at ${gatewayChunkWindow} tokens` : ""
+		}`,
+		recovery: event.preparation.previousSummary
+			? ""
+			: " This session has no persisted summary yet, so the span cannot shrink until one compaction succeeds: run /compact once with a large-context non-ScaleDown model, then switch back to ScaleDown.",
+	};
 
 	// --- single-flight guard (R-SUMMODEL-019/020/025, ADR-0006) ---
 	// Everything from here to the flight assignment is synchronous, so two
@@ -338,7 +361,7 @@ export async function handleSessionBeforeCompact(
 		// superseded compaction whose result will be discarded below.
 		const accepted =
 			scaleDown && !event.signal.aborted && scaleDownBudget !== undefined && scaleDownRouteKind !== undefined
-				? acceptScaleDownResult(result, ctx, ref, scaleDownRouteKind, scaleDownBudget)
+				? acceptScaleDownResult(result, ctx, ref, scaleDownRouteKind, scaleDownBudget, span)
 				: result;
 		resolveFlight(accepted);
 		debugLog(`flight ${key}: resolved`);
@@ -418,7 +441,7 @@ export async function handleSessionBeforeCompact(
 
 		ctx.ui.notify(
 			errorClass === "transient"
-				? `Compaction summariser ${ref} timed out (${describeError(error)}). qi's built-in compaction will take over. If this repeats, run /compact-model test or pick a faster model.`
+				? `Compaction summariser ${ref} timed out (${describeError(error)}). qi's built-in compaction will take over. If this repeats, run /compact-model test or pick a faster model. The failed request covered ${span.span}.${span.recovery}`
 				: `Compaction with ${ref} failed: ${describeError(error)}. Falling back to the session model.`,
 			"warning",
 		);

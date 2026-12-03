@@ -189,6 +189,27 @@ describe("/compact-model status", () => {
 		expect(message).toContain("[session-only fallback (settings write failed)]");
 	});
 
+	it("reports the gateway chunk window for a ScaleDown gateway model", async () => {
+		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			maxTokens: 4_000,
+			contextWindow: 1_000_000,
+		});
+		const { context, session } = setupWithModels([sessionModel, bigGateway]);
+		seedHost(bigGateway.provider, bigGateway.id);
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const message = context.notifications[0]?.message ?? "";
+		expect(message).toContain("ScaleDown gateway chunk window: 200000 tokens");
+		expect(message).toContain("QI_SCALEDOWN_CHUNK_TOKENS");
+	});
+
+	it("omits the chunk window for a non-ScaleDown model", async () => {
+		seedHost("openai", "gpt-5");
+		const { context, session } = setup();
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		expect(context.notifications[0]?.message ?? "").not.toContain("chunk window");
+	});
+
 	it("notes the per-session settings cache", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);

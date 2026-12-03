@@ -398,6 +398,45 @@ describe("ScaleDown error mapping", () => {
 		expect(compactMock).toHaveBeenCalledTimes(1);
 	});
 
+	it("includes span size, chunk window, and recovery guidance on a gateway timeout", async () => {
+		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			maxTokens: 4_000,
+			contextWindow: 1_000_000,
+		});
+		const fake = fakeRegistry({ models: [sessionModel, bigGateway] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		hostCompactionModel = { provider: bigGateway.provider, modelId: bigGateway.id };
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
+		await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation(), tokensBefore: 900_000 } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		const message = warnings[0]?.message ?? "";
+		expect(message).toContain("3 messages / 900000 tokens");
+		expect(message).toContain("gateway chunks at 200000 tokens");
+		expect(message).toContain("no persisted summary yet");
+	});
+
+	it("omits the recovery sentence once a summary is already persisted", async () => {
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
+		await handleSessionBeforeCompact(
+			fakeCompactEvent({
+				preparation: { ...preparation(), previousSummary: "earlier summary", tokensBefore: 5_000 } as never,
+			}),
+			context.ctx,
+			createSummariserSession(),
+		);
+		const message = context.notifications.find((n) => n.type === "warning")?.message ?? "";
+		expect(message).toContain("3 messages / 5000 tokens");
+		expect(message).not.toContain("no persisted summary yet");
+	});
+
 	it("maps 422 to one malformed-request warning", async () => {
 		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();

@@ -30,6 +30,7 @@ import { readHostCompactionModel, writeHostCompactionModel } from "./host-settin
 import { ModelPickerComponent } from "./picker.ts";
 import {
 	isScaleDownSummariser,
+	resolveGatewayChunkWindow,
 	resolveScaleDownBudget,
 	scaleDownRoute,
 	unwrapScaleDownSummary,
@@ -385,6 +386,11 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 				? "Adapter: extension intercepts to shape the ScaleDown request (ADR-0009)."
 				: "Adapter: not needed; the extension makes the host compaction call.",
 		);
+		if (isScaleDownSummariser(plan.model) && scaleDownRoute(plan.model) === "gateway") {
+			lines.push(
+				`ScaleDown gateway chunk window: ${resolveGatewayChunkWindow(plan.model)} tokens (QI_SCALEDOWN_CHUNK_TOKENS to override).`,
+			);
+		}
 	} else if (hostRef) {
 		lines.push(`Effective: ${hostRef} (qi built-in compaction)`);
 		lines.push("Adapter: none; the host owns compaction (replayPrefix, host credentials).");
