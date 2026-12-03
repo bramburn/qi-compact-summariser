@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,9 +10,12 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 	CONFIG_DIR_NAME: ".qi",
 }));
 
-const { clearSelection, getStatePath, loadSelection, saveSelection, STATE_VERSION } = await import("../src/config.ts");
+const { clearSelection, getStatePath, loadSelection, runStateMigration, STATE_VERSION } = await import(
+	"../src/config.ts"
+);
 
 async function writeRaw(contents: string): Promise<void> {
+	mkdirSync(join(agentDir, "extensions", "qi-compact-summariser"), { recursive: true });
 	writeFileSync(getStatePath(), contents, "utf8");
 }
 
@@ -24,76 +27,76 @@ beforeEach(async () => {
 	await clearSelection();
 });
 
-describe("selection state", () => {
-	it("reports no selection when the file is absent", async () => {
+describe("state v4", () => {
+	it("reports an empty state when the file is absent, and creates nothing", async () => {
 		const loaded = await loadSelection();
-		expect(loaded.state).toEqual({ version: 3, selection: null, updatedAt: new Date(0).toISOString() });
+		expect(loaded.state).toEqual({ version: 4, updatedAt: new Date(0).toISOString() });
 		expect(loaded.problem).toBeUndefined();
 		expect(loaded.migratedFrom).toBeUndefined();
 		expect(existsSync(getStatePath())).toBe(false);
 	});
 
-	it("round-trips a saved selection as a v2 document", async () => {
-		await saveSelection("openai", "gpt-5");
-		const raw = JSON.parse(readFileSync(getStatePath(), "utf8"));
-		expect(raw.version).toBe(STATE_VERSION);
-		expect(raw.selection).toEqual({ provider: "openai", modelId: "gpt-5" });
-
-		const loaded = await loadSelection();
-		expect(loaded.state.selection).toEqual({ provider: "openai", modelId: "gpt-5" });
-		expect(loaded.state.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-		expect(loaded.problem).toBeUndefined();
+	it("accepts a valid v4 document and never rewrites it", async () => {
+		const raw = `${JSON.stringify({ version: 4, selection: null, proactiveThreshold: 0.75, updatedAt: "2026-01-01T00:00:00.000Z" })}\n`;
+		await writeRaw(raw);
+		const first = await loadSelection();
+		const second = await loadSelection();
+		expect(first.state).toEqual({
+			version: 4,
+			proactiveThreshold: 0.75,
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		});
+		expect(second).toEqual(first);
+		expect(readFileSync(getStatePath(), "utf8")).toBe(raw);
 	});
 
-	it("clears a saved selection", async () => {
-		await saveSelection("openai", "gpt-5");
-		await clearSelection();
-		expect((await loadSelection()).state.selection).toBeNull();
-	});
-
-	it("quarantines malformed JSON and reports once per load", async () => {
-		await saveSelection("openai", "gpt-5");
-		await writeRaw("{not json");
+	it("rejects a v4 document that still carries a selection", async () => {
+		await writeRaw(
+			JSON.stringify({ version: 4, selection: { provider: "openai", modelId: "gpt-5" }, updatedAt: "x" }),
+		);
 		const loaded = await loadSelection();
-		expect(loaded.state.selection).toBeNull();
-		expect(loaded.problem).toContain("Could not parse");
-		expect(loaded.problem).toContain(".corrupt-");
+		expect(loaded.problem).toContain("version 4 selection must be null");
 		expect(files().some((name) => name.startsWith("state.json.corrupt-"))).toBe(true);
 	});
 
-	it("quarantines an unsupported version", async () => {
-		await writeRaw(JSON.stringify({ version: 99, selection: { provider: "openai", modelId: "gpt-5" } }));
+	it("quarantines malformed JSON", async () => {
+		await writeRaw("{not json");
 		const loaded = await loadSelection();
-		expect(loaded.state.selection).toBeNull();
-		expect(loaded.problem).toContain("unsupported version");
+		expect(loaded.problem).toContain("Could not parse");
+		expect(loaded.problem).toContain(".corrupt-");
 	});
 
-	it("quarantines a v2 document with an invalid selection", async () => {
-		await writeRaw(JSON.stringify({ version: 2, selection: { provider: 7, modelId: "gpt-5" }, updatedAt: "x" }));
-		const loaded = await loadSelection();
-		expect(loaded.state.selection).toBeNull();
-		expect(loaded.problem).toContain("selection must be");
+	it("quarantines an unsupported version", async () => {
+		await writeRaw(JSON.stringify({ version: 99, selection: null }));
+		expect((await loadSelection()).problem).toContain("unsupported version");
 	});
 
 	it("quarantines a non-object document", async () => {
 		await writeRaw("[1,2,3]");
-		const loaded = await loadSelection();
-		expect(loaded.state.selection).toBeNull();
-		expect(loaded.problem).toContain("expected a JSON object");
+		expect((await loadSelection()).problem).toContain("expected a JSON object");
 	});
 
-	it("never rewrites a valid v2 document on load", async () => {
-		await saveSelection("openai", "gpt-5");
-		const before = readFileSync(getStatePath(), "utf8");
-		const first = await loadSelection();
-		const second = await loadSelection();
-		expect(readFileSync(getStatePath(), "utf8")).toBe(before);
-		expect(second).toEqual(first);
+	it("quarantines an invalid proactiveThreshold", async () => {
+		await writeRaw(JSON.stringify({ version: 4, selection: null, proactiveThreshold: "soon", updatedAt: "x" }));
+		expect((await loadSelection()).problem).toContain("proactiveThreshold must be a finite number");
 	});
 
 	it("does not leave a temp file behind", async () => {
-		await saveSelection("openai", "gpt-5");
-		const leftovers = files().filter((name) => name.includes(".tmp-"));
-		expect(leftovers).toEqual([]);
+		await writeRaw(JSON.stringify({ version: 4, selection: null, updatedAt: "x" }));
+		await loadSelection();
+		expect(files().filter((name) => name.includes(".tmp-"))).toEqual([]);
+	});
+});
+
+describe("runStateMigration on v4", () => {
+	it("reports missing without writing", async () => {
+		expect(await runStateMigration(getStatePath())).toEqual({ outcome: "missing" });
+	});
+
+	it("reports already-v4 without rewriting", async () => {
+		const raw = JSON.stringify({ version: STATE_VERSION, selection: null, updatedAt: "x" });
+		await writeRaw(raw);
+		expect(await runStateMigration(getStatePath())).toEqual({ outcome: "already-v4" });
+		expect(readFileSync(getStatePath(), "utf8")).toBe(raw);
 	});
 });

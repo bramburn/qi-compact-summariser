@@ -1,11 +1,10 @@
 /**
  * Per-session extension state.
  *
- * Pure advisory cache: `selection` is hydrated from the persisted v2 state
- * file on `session_start` and written through to disk on every change, so the
- * choice survives process restarts and works under both Bun and Node
- * (ADR-0007). Disk is always the source of truth; on write failure the
- * in-memory value is kept for this session and the user is notified once.
+ * ADR-0010: qi's `compactionModel` setting is the single persisted argument.
+ * `selection` is only a volatile fallback set when a settings write fails (it
+ * dies with the session and is never persisted). `proactiveThreshold` is still
+ * hydrated from the extension state file (v4, ADR-0008).
  */
 
 import type { ExtensionContext, ModelRegistry } from "@bramburn/qi-coding-agent";
@@ -15,7 +14,7 @@ import type { CompactionFlight } from "./inflight.ts";
 import type { ModelRef } from "./resolve.ts";
 
 export interface SummariserSession {
-	/** Effective selection for this session (hydrated from disk, then overridden by `/compact-model`). */
+	/** Volatile fallback used only after a failed qi-settings write (ADR-0010). */
 	selection?: ModelRef;
 	/** Last registry snapshot, refreshed on `session_start`. */
 	candidates: Candidate[];
@@ -26,10 +25,12 @@ export interface SummariserSession {
 	reportedProblem?: string;
 	/** Override advisory already shown in this session. */
 	warnedOverride?: boolean;
-	/** Persist-failure warning already shown in this session (ADR-0007). */
+	/** Settings/persist-failure warning already shown in this session (ADR-0007/0010). */
 	warnedPersist?: boolean;
-	/** Migration notice already shown in this session (ADR-0007). */
+	/** Migration notice already shown in this session (ADR-0007/0010). */
 	reportedMigration?: boolean;
+	/** Import/supersede notice already shown in this session (ADR-0010). */
+	reportedImport?: boolean;
 	/** In-flight extension compaction, if any (R-SUMMODEL-019, ADR-0006). */
 	flight?: CompactionFlight;
 	/**
@@ -62,16 +63,22 @@ function describeError(error: unknown): string {
 }
 
 /**
- * Hydrate the session cache from the persisted state file.
+ * Hydrate the session cache from the persisted state file and the v3 -> v4
+ * import (ADR-0010).
  *
  * Never throws: a broken or unreadable state file is reported once and the
- * session continues with no persisted selection. A v1 file is upgraded lazily
- * by `loadSelection()` (ADR-0007).
+ * session continues. A v3 selection that could not be imported (settings write
+ * failed) becomes a volatile fallback for this session so the user's choice is
+ * not lost; the import retries next load.
  */
-export async function hydrateSessionState(session: SummariserSession, ctx: ExtensionContext): Promise<void> {
+export async function hydrateSessionState(
+	session: SummariserSession,
+	ctx: ExtensionContext,
+	deps: { writer?: import("./host-setting.ts").HostSettingsWriter } = {},
+): Promise<void> {
 	let loaded: Awaited<ReturnType<typeof loadSelection>>;
 	try {
-		loaded = await loadSelection();
+		loaded = await loadSelection({ cwd: ctx.cwd, writer: deps.writer });
 	} catch (error) {
 		const problem = `Could not load the compaction summariser selection: ${describeError(error)}. Using the session model.`;
 		if (session.reportedProblem !== problem) {
@@ -89,13 +96,30 @@ export async function hydrateSessionState(session: SummariserSession, ctx: Exten
 	if (loaded.migratedFrom !== undefined && !session.reportedMigration) {
 		session.reportedMigration = true;
 		ctx.ui.notify(
-			`Compaction summariser state upgraded to version 3 (was version ${loaded.migratedFrom}; ADR-0007).`,
+			`Compaction summariser state upgraded to version 4 (was version ${loaded.migratedFrom}; ADR-0007/0010).`,
 			"info",
 		);
 	}
 
-	if (loaded.state.selection) {
-		session.selection = loaded.state.selection;
+	if (loaded.importOutcome === "superseded" && !session.reportedImport) {
+		session.reportedImport = true;
+		ctx.ui.notify(
+			"Compaction summariser selection discarded: qi's compactionModel setting already exists and wins (ADR-0010).",
+			"info",
+		);
+	}
+	if (loaded.importOutcome === "imported" && !session.reportedImport) {
+		session.reportedImport = true;
+		ctx.ui.notify(
+			"Compaction summariser selection imported into qi's compactionModel setting (applies to all sessions; ADR-0010).",
+			"info",
+		);
+	}
+
+	// A legacy selection that could not be imported is used for this session
+	// only. Never persist it again.
+	if (loaded.legacySelection) {
+		session.selection = loaded.legacySelection;
 	}
 	if (loaded.state.proactiveThreshold !== undefined) {
 		session.proactiveThreshold = loaded.state.proactiveThreshold;
