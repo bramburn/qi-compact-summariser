@@ -169,7 +169,7 @@ describe("ScaleDown request shaping", () => {
 		expect(summaryMaxTokens).toBe(16_384);
 	});
 
-	it("preserves message boundaries and shapes the chunk window on the gateway route", async () => {
+	it("preserves message boundaries and shapes the chunk window to 48k on the gateway route", async () => {
 		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
 			baseUrl: "https://openrouter.ai/api/v1",
 			maxTokens: 4_000,
@@ -190,13 +190,13 @@ describe("ScaleDown request shaping", () => {
 		expect(compactMock).toHaveBeenCalledTimes(1);
 		const [prep, model] = lastCall();
 		const shaped = prep as unknown as { messagesToSummarize: { role: string }[]; isSplitTurn: boolean };
-		expect(shaped.messagesToSummarize.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+		expect(shaped.messagesToSummarize.map((m) => m.role)).toEqual(["user", "user", "user"]);
 		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"role":"tool');
-		expect((model as { contextWindow: number }).contextWindow).toBe(200_000);
+		expect((model as { contextWindow: number }).contextWindow).toBe(120_003);
 		expect((model as { maxTokens: number }).maxTokens).toBe(4_000);
 	});
 
-	it("honours QI_SCALEDOWN_CHUNK_TOKENS and clamps it to the registry window", async () => {
+	it("honours QI_SCALEDOWN_CHUNK_TOKENS and derives the window from the host formula", async () => {
 		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
 			baseUrl: "https://openrouter.ai/api/v1",
 			maxTokens: 4_000,
@@ -205,7 +205,7 @@ describe("ScaleDown request shaping", () => {
 		const fake = fakeRegistry({ models: [sessionModel, bigGateway] });
 		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
 		hostCompactionModel = { provider: bigGateway.provider, modelId: bigGateway.id };
-		process.env.QI_SCALEDOWN_CHUNK_TOKENS = "500000";
+		process.env.QI_SCALEDOWN_CHUNK_TOKENS = "80000";
 		try {
 			compactMock.mockResolvedValueOnce(fakeCompactionResult("ok"));
 			await handleSessionBeforeCompact(
@@ -217,7 +217,7 @@ describe("ScaleDown request shaping", () => {
 			delete process.env.QI_SCALEDOWN_CHUNK_TOKENS;
 		}
 		const [, model] = lastCall();
-		expect((model as { contextWindow: number }).contextWindow).toBe(500_000);
+		expect((model as { contextWindow: number }).contextWindow).toBe(200_003);
 	});
 
 	it("keeps the split-turn prefix on the gateway route so the host can chunk both", async () => {
@@ -417,7 +417,7 @@ describe("ScaleDown error mapping", () => {
 		expect(warnings).toHaveLength(1);
 		const message = warnings[0]?.message ?? "";
 		expect(message).toContain("3 messages / 900000 tokens");
-		expect(message).toContain("gateway chunks at 200000 tokens");
+		expect(message).toContain("gateway chunks at 48000 tokens");
 		expect(message).toContain("no persisted summary yet");
 	});
 

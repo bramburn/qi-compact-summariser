@@ -189,7 +189,7 @@ describe("/compact-model status", () => {
 		expect(message).toContain("[session-only fallback (settings write failed)]");
 	});
 
-	it("reports the gateway chunk window for a ScaleDown gateway model", async () => {
+	it("reports the gateway chunk target for a ScaleDown gateway model", async () => {
 		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
 			baseUrl: "https://openrouter.ai/api/v1",
 			maxTokens: 4_000,
@@ -199,7 +199,7 @@ describe("/compact-model status", () => {
 		seedHost(bigGateway.provider, bigGateway.id);
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
 		const message = context.notifications[0]?.message ?? "";
-		expect(message).toContain("ScaleDown gateway chunk window: 200000 tokens");
+		expect(message).toContain("ScaleDown gateway chunk target: 48000 input tokens/chunk");
 		expect(message).toContain("QI_SCALEDOWN_CHUNK_TOKENS");
 	});
 

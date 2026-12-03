@@ -26,17 +26,15 @@ import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlight, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
 import { settleProactive } from "./proactive.ts";
 import {
-	flattenMessagesForGateway,
 	flattenTranscript,
 	isScaleDownStreamingRejection,
 	isScaleDownSummariser,
-	resolveGatewayChunkWindow,
 	resolveScaleDownBudget,
 	type ScaleDownRoute,
 	scaleDownRoute,
-	shapeGatewayModel,
-	shapePreparationForGateway,
+	shapeGatewayPreparation,
 	shapePreparationForPlainText,
+	shapeScaleDownGatewayModel,
 	shapeScaleDownModel,
 	unwrapScaleDownSummary,
 } from "./providers/scaledown.ts";
@@ -223,7 +221,7 @@ export async function handleSessionBeforeCompact(
 	let callSummaryMaxTokens = settings.summaryMaxTokens;
 	let scaleDownBudget: number | undefined;
 	let scaleDownRouteKind: ScaleDownRoute | undefined;
-	let gatewayChunkWindow: number | undefined;
+	let gatewayChunkTokens: number | undefined;
 	if (scaleDown) {
 		scaleDownBudget = resolveScaleDownBudget(model);
 		scaleDownRouteKind = scaleDownRoute(model);
@@ -232,19 +230,19 @@ export async function handleSessionBeforeCompact(
 		callSummaryMaxTokens = Math.min(settings.summaryMaxTokens ?? scaleDownBudget, scaleDownBudget);
 		if (scaleDownRouteKind === "gateway") {
 			// Gateway responses are plain text (W-39), so the host's chunker and
-			// outer truncation guard are enough: keep message boundaries and let
-			// qi map-reduce large spans instead of sending one giant request.
-			const gatewayHistory = flattenMessagesForGateway(event.preparation.messagesToSummarize);
-			const gatewayPrefix = flattenMessagesForGateway(event.preparation.turnPrefixMessages);
-			if (gatewayHistory.length === 0 && gatewayPrefix.length === 0) {
+			// outer truncation guard are enough: keep message boundaries, segment
+			// oversized messages, and let qi map-reduce ~48k-token chunks instead
+			// of sending one giant request (ADR-0011).
+			const gateway = shapeGatewayPreparation(event.preparation, model);
+			if (gateway.empty) {
 				debugLog(`hook: ${ref} gateway flatten produced no messages; abstaining`);
 				return undefined;
 			}
-			callPreparation = shapePreparationForGateway(event.preparation, gatewayHistory, gatewayPrefix);
-			callModel = shapeGatewayModel(callModel);
-			gatewayChunkWindow = resolveGatewayChunkWindow(model);
+			callPreparation = gateway.preparation;
+			callModel = shapeScaleDownGatewayModel(callModel);
+			gatewayChunkTokens = gateway.chunkTokens;
 			debugLog(
-				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gatewayHistory.length} chunkWindow=${gatewayChunkWindow}`,
+				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gateway.preparation.messagesToSummarize.length} chunkTokens=${gatewayChunkTokens}`,
 			);
 		} else {
 			const flattened = flattenTranscript([
@@ -267,7 +265,7 @@ export async function handleSessionBeforeCompact(
 		(event.preparation.messagesToSummarize?.length ?? 0) + (event.preparation.turnPrefixMessages?.length ?? 0);
 	const span: SpanContext = {
 		span: `${spanMessages} messages / ${event.preparation.tokensBefore ?? 0} tokens${
-			gatewayChunkWindow !== undefined ? `, gateway chunks at ${gatewayChunkWindow} tokens` : ""
+			gatewayChunkTokens !== undefined ? `, gateway chunks at ${gatewayChunkTokens} tokens` : ""
 		}`,
 		recovery: event.preparation.previousSummary
 			? ""

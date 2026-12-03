@@ -30,8 +30,8 @@ import { readHostCompactionModel, writeHostCompactionModel } from "./host-settin
 import { ModelPickerComponent } from "./picker.ts";
 import {
 	isScaleDownSummariser,
-	resolveGatewayChunkWindow,
 	resolveScaleDownBudget,
+	resolveScaleDownGatewayChunkTokens,
 	scaleDownRoute,
 	unwrapScaleDownSummary,
 } from "./providers/scaledown.ts";
@@ -388,7 +388,7 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 		);
 		if (isScaleDownSummariser(plan.model) && scaleDownRoute(plan.model) === "gateway") {
 			lines.push(
-				`ScaleDown gateway chunk window: ${resolveGatewayChunkWindow(plan.model)} tokens (QI_SCALEDOWN_CHUNK_TOKENS to override).`,
+				`ScaleDown gateway chunk target: ${resolveScaleDownGatewayChunkTokens(plan.model)} input tokens/chunk (QI_SCALEDOWN_CHUNK_TOKENS to override); summarises only the active un-compacted working window.`,
 			);
 		}
 	} else if (hostRef) {
