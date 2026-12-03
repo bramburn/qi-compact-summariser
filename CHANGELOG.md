@@ -4,10 +4,13 @@
 
 ### Fixed
 
-- A large un-compacted span no longer goes to the OpenRouter/Kilo gateway as one giant request. The gateway route now flattens **per message** (boundaries and order preserved, tool calls/results rendered as text), so qi's chunker, sequential folding, and split-and-retry engage and a 1M+ span becomes several ~80k-token requests instead of one 400/504. The direct route keeps the single-message flatten and stays blocked (0.9.0). ADR-0009 addendum 2 records the host evidence (G1/G2/G3).
-- New `QI_SCALEDOWN_CHUNK_TOKENS` override and shaped `contextWindow` (default 200000, clamped to [16000, registry window]) for the gateway route. The extension still never chunks or retries itself.
-- Transient (500/504) and truncation warnings now report the failed span (messages, `tokensBefore`, chunk window) and, when no summary has ever been persisted, the unsticking recipe: compact once with a large-context non-ScaleDown model, then switch back.
-- `/compact-model status` reports the shaped gateway chunk window.
+- A large un-compacted span no longer goes to the OpenRouter/Kilo gateway as one giant request. The gateway route flattens **per message** (boundaries/order preserved, tool calls and results rendered as text), so qi's chunker, sequential folding, and split-and-retry engage. ADR-0011 records the host evidence (G1/G2/G3).
+- The gateway chunk target is **48000 input tokens** (was a 200k window), with `contextWindow` derived from qi's real `floor(window * 0.4)` formula. `QI_SCALEDOWN_CHUNK_TOKENS` overrides it, clamped to [16000, registry ceiling]; the window is never raised.
+- Oversized messages (for example a 100k-token `repomix`/`read` output) are split on newline boundaries into `[part i/n]` user messages, so one giant result cannot form an unsplittable chunk.
+- **Fallback under unified settings:** when qi's `compactionModel` is the ScaleDown model (or a capability-blocked ref), a failed adapter call now runs one `compact()` with the **session model** and the unmutated preparation instead of handing back to the same broken model unadapted. Later compactions recover silently; aborts stay silent.
+- **Direct-route guard:** `/compact-model` refuses to persist `scaledown-direct/*` (the direct API rejects streaming, W-40) and names the OpenRouter route; candidate rows say "streaming unsupported"; `status` warns when the direct route is already persisted; proactive compaction is inert for it.
+- Transient (500/504) and truncation warnings report the failed span (messages, `tokensBefore`, chunk target) and, when no summary has ever been persisted, the unsticking recipe.
+- `/compact-model status` reports the gateway chunk target and the active-window scope.
 
 ## [0.9.0] - 2026-12-06
 

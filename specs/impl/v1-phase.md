@@ -46,6 +46,9 @@
 | W-40 | Direct-route streaming incompatibility: one actionable warning naming the OpenRouter route, ref blocked for the session | W-39 | ADR-0009 addendum, R-SUMMODEL-028 | `test/summarise-scaledown.test.ts` |
 | W-41 | Chunk-safe gateway shaping: per-message flatten, shaped `contextWindow` with `QI_SCALEDOWN_CHUNK_TOKENS`, direct route unchanged | W-40 | R-SUMMODEL-026 (AC1a/AC1b/AC6), ADR-0009 addendum 2 | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
 | W-42 | Span-size diagnostics in transient/truncation warnings and the gateway chunk window in `/compact-model status` | W-41 | R-SUMMODEL-021, ADR-0009 addendum 2 | `test/summarise-scaledown.test.ts`, `test/command.test.ts` |
+| W-43 | 48k gateway chunk target with host-formula window shaping and oversized-message segmentation | W-42 | R-SUMMODEL-034, ADR-0011 | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
+| W-44 | Direct-route ScaleDown selection guard: refusal in `/compact-model`, candidate annotation, status warning, proactive inertness | W-43 | R-SUMMODEL-035, ADR-0011 | `test/command.test.ts`, `test/candidates.test.ts`, `test/proactive.test.ts` |
+| W-45 | Session-model fallback when `hostRef` is ScaleDown/capability-blocked, including later blocked compactions | W-44 | R-SUMMODEL-007, R-SUMMODEL-008, R-SUMMODEL-035, ADR-0011 | `test/summarise-scaledown.test.ts`, `test/summarise-capability.test.ts`, `test/summarise-concurrency.test.ts` |
 
 ## Verification strategy
 

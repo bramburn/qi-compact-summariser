@@ -130,6 +130,22 @@ describe("handleTurnEnd", () => {
 		expect(h.compact).not.toHaveBeenCalled();
 	});
 
+	it("is inert for the unsupported ScaleDown direct route", async () => {
+		const direct = fakeModel("scaledown", "summarize-1", { baseUrl: "https://api.scaledown.ai/v1" });
+		const fake = fakeRegistry({ models: [sessionModel, direct] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		const compact = vi.fn();
+		const ctx = context.ctx as unknown as Record<string, unknown>;
+		ctx.compact = compact;
+		ctx.getContextUsage = () => ({ tokens: 80_000, contextWindow: 100_000, percent: 80 });
+		const session = createSummariserSession();
+		session.selection = { provider: direct.provider, modelId: direct.id };
+		await handleTurnEnd(context.ctx, session, deps());
+		expect(compact).not.toHaveBeenCalled();
+		expect(context.notifications).toEqual([]);
+		expect(session.proactiveNotifiedAt).toBeUndefined();
+	});
+
 	it("is inert for a capability-blocked ref", async () => {
 		const h = harness();
 		h.session.capabilityBlockedRefs.add("cheap-provider/big-output");

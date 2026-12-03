@@ -2,16 +2,20 @@ import { describe, expect, it } from "vitest";
 import {
 	flattenMessagesForGateway,
 	flattenTranscript,
+	hostChunkBudget,
 	isScaleDownSummariser,
-	resolveGatewayChunkWindow,
+	isUnsupportedScaleDownDirect,
 	resolveScaleDownBudget,
+	resolveScaleDownGatewayChunkTokens,
 	SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS,
-	SCALEDOWN_GATEWAY_CHUNK_WINDOW,
-	SCALEDOWN_MIN_CHUNK_WINDOW,
+	SCALEDOWN_GATEWAY_CHUNK_TOKENS,
+	SCALEDOWN_MIN_CHUNK_TOKENS,
 	scaleDownRoute,
-	shapeGatewayModel,
+	shapeGatewayPreparation,
 	shapePreparationForPlainText,
+	shapeScaleDownGatewayModel,
 	shapeScaleDownModel,
+	splitOversizedText,
 	unwrapScaleDownSummary,
 } from "../src/providers/scaledown.ts";
 
@@ -264,7 +268,7 @@ describe("flattenMessagesForGateway", () => {
 	it("preserves message count and order minus system/empty messages", () => {
 		const flattened = flattenMessagesForGateway(transcript);
 		expect(flattened).toHaveLength(3);
-		expect(flattened.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+		expect(flattened.map((m) => m.role)).toEqual(["user", "user", "user"]);
 		expect(flattened.map((m) => (m as { timestamp: number }).timestamp)).toEqual([1, 2, 3]);
 	});
 
@@ -288,37 +292,137 @@ describe("flattenMessagesForGateway", () => {
 	});
 });
 
-describe("resolveGatewayChunkWindow", () => {
+describe("resolveScaleDownGatewayChunkTokens", () => {
 	const million = { ...gateway, contextWindow: 1_000_000 };
 	const small = { ...gateway, contextWindow: 32_000 };
 
-	it("defaults to the gateway chunk target", () => {
-		expect(resolveGatewayChunkWindow(gateway, undefined)).toBe(SCALEDOWN_GATEWAY_CHUNK_WINDOW);
-		expect(resolveGatewayChunkWindow(million, "")).toBe(SCALEDOWN_GATEWAY_CHUNK_WINDOW);
+	it("defaults to 48000 input tokens per chunk", () => {
+		expect(resolveScaleDownGatewayChunkTokens(gateway, undefined)).toBe(SCALEDOWN_GATEWAY_CHUNK_TOKENS);
+		expect(resolveScaleDownGatewayChunkTokens(million, "")).toBe(SCALEDOWN_GATEWAY_CHUNK_TOKENS);
 	});
 
-	it("honours a finite env override below the registry window", () => {
-		expect(resolveGatewayChunkWindow(million, "500000")).toBe(500_000);
-		expect(resolveGatewayChunkWindow(million, "1024")).toBe(SCALEDOWN_MIN_CHUNK_WINDOW);
+	it("honours a finite override below the host ceiling", () => {
+		expect(resolveScaleDownGatewayChunkTokens(million, "80000")).toBe(80_000);
+		expect(resolveScaleDownGatewayChunkTokens(million, "1000")).toBe(SCALEDOWN_MIN_CHUNK_TOKENS);
 	});
 
-	it("ignores malformed overrides and never exceeds the registry window", () => {
-		expect(resolveGatewayChunkWindow(million, "nonsense")).toBe(SCALEDOWN_GATEWAY_CHUNK_WINDOW);
-		expect(resolveGatewayChunkWindow(million, "-5")).toBe(SCALEDOWN_GATEWAY_CHUNK_WINDOW);
-		expect(resolveGatewayChunkWindow(small, "500000")).toBe(32_000);
-		expect(resolveGatewayChunkWindow(small, undefined)).toBe(32_000);
+	it("ignores malformed overrides and never exceeds the host ceiling", () => {
+		expect(resolveScaleDownGatewayChunkTokens(million, "nonsense")).toBe(SCALEDOWN_GATEWAY_CHUNK_TOKENS);
+		expect(resolveScaleDownGatewayChunkTokens(million, "-5")).toBe(SCALEDOWN_GATEWAY_CHUNK_TOKENS);
+		// A 32k registry window yields floor(32000 * 0.4) = 12800, which the host
+		// floors back to its 20k minimum, so the ceiling is 20k.
+		expect(resolveScaleDownGatewayChunkTokens(small, "48000")).toBe(20_000);
 	});
 });
 
-describe("shapeGatewayModel", () => {
-	it("lowers only contextWindow and keeps the route budget", () => {
-		const shaped = shapeGatewayModel({
+describe("hostChunkBudget", () => {
+	it("mirrors qi's formula (0.4 * window, clamped to 20k..100k)", () => {
+		expect(hostChunkBudget(120_000)).toBe(48_000);
+		expect(hostChunkBudget(1_000_000)).toBe(100_000);
+		expect(hostChunkBudget(32_000)).toBe(20_000);
+	});
+});
+
+describe("shapeScaleDownGatewayModel", () => {
+	it("lowers contextWindow so the host's 0.4 formula yields 48000, keeping the budget", () => {
+		const shaped = shapeScaleDownGatewayModel({
 			...gateway,
 			maxTokens: OPENROUTER_ADVERTISED_OUTPUT,
 			contextWindow: 1_000_000,
 		});
-		expect(shaped.contextWindow).toBe(SCALEDOWN_GATEWAY_CHUNK_WINDOW);
+		expect(shaped.contextWindow).toBe(120_003);
+		expect(hostChunkBudget(shaped.contextWindow ?? 0)).toBe(48_001);
 		expect(shaped.maxTokens).toBe(OPENROUTER_ADVERTISED_OUTPUT);
 		expect(shaped.provider).toBe("openrouter");
+	});
+
+	it("honours the env override and never raises a smaller registry window", () => {
+		const shaped = shapeScaleDownGatewayModel({ ...gateway, contextWindow: 1_000_000 }, "80000");
+		expect(shaped.contextWindow).toBe(200_003);
+		const small = shapeScaleDownGatewayModel({ ...gateway, contextWindow: 60_000 }, "80000");
+		expect(small.contextWindow).toBe(60_000);
+	});
+});
+
+describe("isUnsupportedScaleDownDirect", () => {
+	it("is true only for the direct ScaleDown route", () => {
+		expect(isUnsupportedScaleDownDirect(direct)).toBe(true);
+		expect(isUnsupportedScaleDownDirect(gateway)).toBe(false);
+		expect(isUnsupportedScaleDownDirect({ id: "big-output", provider: "cheap-provider" })).toBe(false);
+	});
+});
+
+describe("splitOversizedText", () => {
+	it("splits long text on newline boundaries within the limit", () => {
+		const text = Array.from({ length: 400 }, (_, index) => `line ${index} ${"x".repeat(40)}`).join("\n");
+		const parts = splitOversizedText(text, 10_000);
+		expect(parts.length).toBeGreaterThan(1);
+		for (const part of parts) expect(part.length).toBeLessThanOrEqual(10_000);
+		expect(parts.join("\n")).toBe(text);
+	});
+
+	it("returns the whole text when it fits, and nothing for empty text", () => {
+		expect(splitOversizedText("short", 100)).toEqual(["short"]);
+		expect(splitOversizedText("   ", 100)).toEqual([]);
+	});
+});
+
+describe("shapeGatewayPreparation", () => {
+	const preparation = {
+		messagesToSummarize: [
+			{ role: "user", content: [{ type: "text", text: "Fix the test." }], timestamp: 1 },
+			{
+				role: "toolResult",
+				toolCallId: "c",
+				toolName: "read",
+				content: [{ type: "text", text: "x" }],
+				isError: false,
+				timestamp: 2,
+			},
+		],
+		turnPrefixMessages: [],
+		isSplitTurn: false,
+		previousSummary: "prior",
+		tokensBefore: 100,
+		firstKeptEntryId: "entry-2",
+	};
+
+	it("flattens without mutating the input and reports the chunk target", () => {
+		const shaped = shapeGatewayPreparation(preparation as never, { ...gateway, contextWindow: 1_000_000 });
+		expect(shaped.chunkTokens).toBe(48_000);
+		expect(shaped.segmentChars).toBe(96_000);
+		expect(shaped.empty).toBe(false);
+		expect(shaped.preparation.messagesToSummarize).toHaveLength(2);
+		expect(shaped.preparation.previousSummary).toBe("prior");
+		expect(preparation.messagesToSummarize).toHaveLength(2);
+		expect(JSON.stringify(preparation)).toContain('"role":"toolResult"');
+		expect(JSON.stringify(shaped.preparation.messagesToSummarize)).not.toContain('"role":"toolResult"');
+	});
+
+	it("segments a giant tool result into several [part i/n] messages", () => {
+		const giant = Array.from({ length: 5000 }, (_, index) => `line ${index} ${"y".repeat(40)}`).join("\n");
+		const shaped = shapeGatewayPreparation(
+			{
+				...preparation,
+				messagesToSummarize: [
+					{
+						role: "toolResult",
+						toolCallId: "c",
+						toolName: "read",
+						content: [{ type: "text", text: giant }],
+						isError: false,
+						timestamp: 1,
+					},
+				],
+			} as never,
+			{ ...gateway, contextWindow: 1_000_000 },
+		);
+		expect(shaped.preparation.messagesToSummarize.length).toBeGreaterThanOrEqual(3);
+		const texts = shaped.preparation.messagesToSummarize.map(
+			(m) => (m as { content: { text: string }[] }).content[0]?.text ?? "",
+		);
+		for (const text of texts) expect(text.length).toBeLessThanOrEqual(96_000);
+		expect(texts[0]).toContain("[part 1/");
+		expect(texts.every((text) => text.includes("line "))).toBe(true);
 	});
 });

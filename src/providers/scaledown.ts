@@ -39,46 +39,115 @@ export interface ScaleDownModelLike {
 }
 
 /**
- * Gateway chunk target (ADR-0009 addendum 2). The gateway returns plain text
- * (W-39), so the host's own chunker and outer truncation guard are sufficient
- * and the single-message rule is only needed on the (blocked) direct route.
- * qi derives its chunk budget as clamp(0.4 * contextWindow, 20k, 100k); this
- * cap only shapes the request, it never chunks, retries, or calls a provider
- * itself (R-SUMMODEL-006).
+ * Gateway chunk target (ADR-0011). qi does not use `contextWindow - reserve` as
+ * the chunk budget: `generateSummaryWithUsage()` computes
+ * `budget = min(100_000, max(20_000, floor(contextWindow * 0.4)))` and skips
+ * chunking when the preparation has fewer than two messages. Presenting a
+ * ~48k-token chunk target therefore means shaping the window to
+ * `chunkTokens / 0.4`. This is request shaping only: the extension never
+ * chunks, retries, or calls a provider itself (R-SUMMODEL-006 as amended).
  */
-export const SCALEDOWN_GATEWAY_CHUNK_WINDOW = 200_000;
+export const SCALEDOWN_GATEWAY_CHUNK_TOKENS = 48_000;
+export const SCALEDOWN_MIN_CHUNK_TOKENS = 16_000;
 export const SCALEDOWN_CHUNK_ENV = "QI_SCALEDOWN_CHUNK_TOKENS";
-export const SCALEDOWN_MIN_CHUNK_WINDOW = 16_000;
+
+/** Host chunk-size fraction (qi 0.85.2, `generateSummaryWithUsage`). */
+const HOST_CHUNK_FRACTION = 0.4;
+/** Host ceiling/floor for a single chunk (qi 0.85.2). */
+const HOST_MAX_CHUNK_TOKENS = 100_000;
+const HOST_MIN_CHUNK_TOKENS = 20_000;
+/** Character-based token estimate used by the host. */
+const CHARS_PER_TOKEN_ESTIMATE = 4;
+
+function advertisedWindow(model: ScaleDownModelLike): number {
+	return typeof model.contextWindow === "number" && model.contextWindow > 0
+		? Math.floor(model.contextWindow)
+		: Number.POSITIVE_INFINITY;
+}
+
+/** The chunk budget the host would use for a given window (qi 0.85.2). */
+export function hostChunkBudget(contextWindow: number): number {
+	return Math.min(
+		HOST_MAX_CHUNK_TOKENS,
+		Math.max(HOST_MIN_CHUNK_TOKENS, Math.floor(contextWindow * HOST_CHUNK_FRACTION)),
+	);
+}
 
 /**
- * Effective window presented to `compact()` on the gateway route. The registry
- * window is an upper bound: the result never exceeds it, and malformed or
- * missing overrides fall back to the default.
+ * Target input tokens per host chunk on a ScaleDown gateway route. Defaults to
+ * 48000, honours `QI_SCALEDOWN_CHUNK_TOKENS`, and clamps to
+ * `[16000, hostChunkBudget(registry window)]`. It never exceeds what the host
+ * would itself allow for the advertised window.
  */
-export function resolveGatewayChunkWindow(
+export function resolveScaleDownGatewayChunkTokens(
 	model: ScaleDownModelLike,
 	env: string | undefined = process.env[SCALEDOWN_CHUNK_ENV],
 ): number {
-	const advertised =
-		typeof model.contextWindow === "number" && model.contextWindow > 0
-			? model.contextWindow
-			: SCALEDOWN_GATEWAY_CHUNK_WINDOW;
+	const ceiling = Math.max(1, hostChunkBudget(advertisedWindow(model)));
+	const floor = Math.min(SCALEDOWN_MIN_CHUNK_TOKENS, ceiling);
 	const parsed = Number(env);
 	const requested =
 		typeof env === "string" && env.trim().length > 0 && Number.isFinite(parsed) && parsed > 0
-			? parsed
-			: SCALEDOWN_GATEWAY_CHUNK_WINDOW;
-	return Math.min(Math.max(Math.floor(requested), SCALEDOWN_MIN_CHUNK_WINDOW), advertised);
+			? Math.floor(parsed)
+			: SCALEDOWN_GATEWAY_CHUNK_TOKENS;
+	return Math.min(Math.max(requested, floor), ceiling);
 }
 
 /**
  * Shaped model for `compact()` on the gateway route. Only `contextWindow` is
- * lowered, which is the single input qi's chunker reads:
- * `budget = min(MAX_CHUNK_TOKENS, max(MIN_CHUNK_TOKENS, floor(window * 0.4)))`
- * in `generateSummaryWithUsage()` (qi 0.85.2, ADR-0009 addendum 2, G2).
+ * lowered, and only enough that the host's `floor(window * 0.4)` equals the
+ * chunk target. The registry window is never raised (ADR-0011 G2).
  */
-export function shapeGatewayModel<T extends ScaleDownModelLike>(model: T): T {
-	return { ...model, contextWindow: resolveGatewayChunkWindow(model) };
+export function shapeScaleDownGatewayModel<T extends ScaleDownModelLike>(
+	model: T,
+	env: string | undefined = process.env[SCALEDOWN_CHUNK_ENV],
+): T {
+	const chunkTokens = resolveScaleDownGatewayChunkTokens(model, env);
+	const desiredWindow = Math.ceil((chunkTokens + 1) / HOST_CHUNK_FRACTION);
+	const registryWindow = advertisedWindow(model);
+	const contextWindow = Number.isFinite(registryWindow) ? Math.min(registryWindow, desiredWindow) : desiredWindow;
+	return { ...model, contextWindow };
+}
+
+/**
+ * True when the model is ScaleDown reached directly at `api.scaledown.ai`,
+ * which rejects the streaming requests qi always sends for compaction (W-40).
+ */
+export function isUnsupportedScaleDownDirect(model: ScaleDownModelLike): boolean {
+	return isScaleDownSummariser(model) && scaleDownRoute(model) === "direct";
+}
+
+/**
+ * Split an oversized text into pieces of at most `maxChars`, preferring
+ * newline boundaries. A single 100k-token tool result must not become an
+ * unsplittable one-message chunk (ADR-0011).
+ */
+export function splitOversizedText(text: string, maxChars: number): string[] {
+	const trimmed = text.trim();
+	if (trimmed.length === 0) return [];
+	const limit = Math.max(256, Math.floor(maxChars));
+	if (trimmed.length <= limit) return [trimmed];
+	const parts: string[] = [];
+	let cursor = 0;
+	while (cursor < trimmed.length) {
+		if (trimmed.length - cursor <= limit) {
+			const tail = trimmed.slice(cursor).trim();
+			if (tail.length > 0) parts.push(tail);
+			break;
+		}
+		const windowEnd = cursor + limit;
+		const newlineAt = trimmed.lastIndexOf("\n", windowEnd);
+		const cut = newlineAt > cursor + Math.floor(limit * 0.25) ? newlineAt + 1 : windowEnd;
+		const slice = trimmed.slice(cursor, cut).trim();
+		if (slice.length > 0) parts.push(slice);
+		cursor = cut;
+	}
+	return parts;
+}
+
+/** Segment limit: half the chunk target, in characters (~24000 tokens at 48k). */
+export function gatewaySegmentChars(chunkTokens: number): number {
+	return Math.max(16_000, Math.floor((chunkTokens / 2) * CHARS_PER_TOKEN_ESTIMATE));
 }
 
 /**
@@ -236,43 +305,80 @@ function gatewayTextMessages(message: unknown): { role: "user" | "assistant"; te
 }
 
 /**
- * Per-message flattening for the gateway route (ADR-0009 addendum 2): message
- * count and order are preserved so qi's chunker and split-and-retry engage
+ * Per-message flattening for the gateway route (ADR-0011): message count and
+ * order are preserved so qi's chunker and split-and-retry engage
  * (`generateSummaryWithUsage()` skips chunking when `messages.length < 2`).
- * Tool calls and tool results are rendered as text inside user/assistant
- * messages; no `tool`/`toolResult` role survives, because ScaleDown rejects
- * them. Empty messages are dropped, never merged.
+ * Tool calls and tool results are rendered as text inside plain user messages;
+ * no `tool`/`toolResult` role and no `toolCall` block survives. Empty messages
+ * are dropped, never merged. A message longer than `maxSegmentChars` is split on
+ * newline boundaries into sequential `[part i/n]` messages so one giant tool
+ * result cannot form an unsplittable chunk.
  */
-export function flattenMessagesForGateway(messages: readonly unknown[]): HostMessage[] {
+export function flattenMessagesForGateway(
+	messages: readonly unknown[],
+	options: { maxSegmentChars?: number } = {},
+): HostMessage[] {
+	const limit = Math.max(256, Math.floor(options.maxSegmentChars ?? Number.POSITIVE_INFINITY));
 	const flattened: HostMessage[] = [];
 	for (const message of messages) {
 		const rendered = gatewayTextMessages(message);
 		if (!rendered) continue;
-		flattened.push({
-			role: rendered.role,
-			content: [{ type: "text", text: rendered.text }],
-			timestamp: isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : Date.now(),
-		} as unknown as HostMessage);
+		const timestamp = isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : Date.now();
+		const segments =
+			rendered.text.length <= limit
+				? [rendered.text]
+				: splitOversizedText(rendered.text, Math.max(256, limit - 20)).map(
+						(part, index, all) => `[part ${index + 1}/${all.length}]\n${part}`,
+					);
+		for (const segment of segments) {
+			flattened.push({
+				role: "user",
+				content: [{ type: "text", text: segment }],
+				timestamp,
+			} as unknown as HostMessage);
+		}
 	}
 	return flattened;
 }
 
+export interface GatewayPreparation {
+	preparation: Preparation;
+	/** True when neither the history nor the turn prefix rendered any message. */
+	empty: boolean;
+	chunkTokens: number;
+	segmentChars: number;
+}
+
 /**
  * Preserve preparation semantics (kept-entry id, split-turn prefix, tokens,
- * file ops) while replacing only the message arrays with their per-message
- * gateway rendering. Unlike the direct route this keeps `isSplitTurn` and the
- * turn prefix, because the host is free to chunk both.
+ * file ops) while replacing only the message arrays with their chunk-safe
+ * gateway rendering. Returns a NEW preparation; the input is never mutated.
+ * Unlike the direct route this keeps `isSplitTurn` and the turn prefix, because
+ * the host is free to chunk both.
  */
-export function shapePreparationForGateway(
+export function shapeGatewayPreparation(
 	preparation: Preparation,
-	messages: HostMessage[],
-	turnPrefixMessages: HostMessage[],
-): Preparation {
+	model: ScaleDownModelLike,
+	env: string | undefined = process.env[SCALEDOWN_CHUNK_ENV],
+): GatewayPreparation {
+	const chunkTokens = resolveScaleDownGatewayChunkTokens(model, env);
+	const segmentChars = gatewaySegmentChars(chunkTokens);
+	const messages = flattenMessagesForGateway(preparation.messagesToSummarize, {
+		maxSegmentChars: segmentChars,
+	});
+	const turnPrefixMessages = flattenMessagesForGateway(preparation.turnPrefixMessages, {
+		maxSegmentChars: segmentChars,
+	});
 	return {
-		...preparation,
-		messagesToSummarize: messages,
-		turnPrefixMessages,
-		previousSummary: normalizePreviousSummary(preparation.previousSummary),
+		preparation: {
+			...preparation,
+			messagesToSummarize: messages,
+			turnPrefixMessages,
+			previousSummary: normalizePreviousSummary(preparation.previousSummary),
+		},
+		empty: messages.length === 0 && turnPrefixMessages.length === 0,
+		chunkTokens,
+		segmentChars,
 	};
 }
 

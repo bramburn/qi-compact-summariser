@@ -10,7 +10,7 @@
 import type { Api, Model } from "@bramburn/qi-ai";
 import type { ModelRegistry } from "@bramburn/qi-coding-agent";
 import { fuzzyFilter } from "@bramburn/qi-tui";
-import { isScaleDownSummariser, resolveScaleDownBudget } from "./providers/scaledown.ts";
+import { isScaleDownSummariser, isUnsupportedScaleDownDirect, resolveScaleDownBudget } from "./providers/scaledown.ts";
 import { getModelSelectorSearchText } from "./search.ts";
 
 export const MAX_PICKER_OPTIONS = 300;
@@ -63,6 +63,7 @@ export function outputBudget(model: Model<Api>): number {
 export function toCandidate(model: Model<Api>): Candidate {
 	const maxTokens = outputBudget(model);
 	const parts = [`ctx ${formatTokens(model.contextWindow)}`, `out ${formatTokens(maxTokens)}`];
+	if (isUnsupportedScaleDownDirect(model)) parts.push("streaming unsupported");
 	if (model.reasoning) parts.push("reasoning");
 	return {
 		provider: model.provider,

@@ -205,10 +205,10 @@ selecting it no longer produces
 
 > **Use the OpenRouter route.** ScaleDown's **direct** API rejects streaming
 > (`400 Streaming is not supported for this model`), and qi ≥ 0.85 always
-> streams compaction requests. A direct selection cannot summarise on those
-> builds: the extension warns once with this remedy, blocks the ref for the
-> session, and lets qi's built-in compaction take over. The OpenRouter/Kilo
-> route supports streaming and works.
+> streams compaction requests. `/compact-model` therefore refuses to write a
+> direct ref to qi's settings and names the gateway route instead. If a direct
+> ref is already persisted, `status` warns, proactive compaction stays inert,
+> and compaction recovers with the session model instead of failing.
 
 ### Routes and output budgets
 
@@ -243,28 +243,27 @@ or `Authorization: Bearer` both work for ScaleDown), then select it:
 
 ### What the adapter does
 
-- Flattens the transcript into one role-labelled user message. Tool calls and
-  results become text; system messages are dropped. No chunking is added.
+- Renders the transcript as plain text with no `tool`/`toolResult` roles. The
+ **direct** route uses one role-labelled user message (and is blocked anyway);
+ the **gateway** route keeps per-message boundaries, segments oversized
+ messages, and lets the host map-reduce ~48k-token chunks.
 - Clamps the output budget route-aware and clears unsupported sampling
-  parameters (ScaleDown accepts only `max_tokens`).
-- Unwraps the JSON envelope and persists the parsed `summary` (plus the host's
-  `<read-files>`/`<modified-files>` block), never the raw JSON.
-- Refuses an inner `finish_reason: "length"` result even when the outer reason
-  is `"stop"`, so a truncated summary is never persisted (R-SUMMODEL-007/028).
-
-Because the request is flattened to one message, the host does not map-reduce
-it: a very long transcript is either summarised in one call or fails with a
-warning. That is deliberate - it guarantees exactly one envelope whose inner
-truncation can be validated. For long sessions, prefer the OpenRouter route
-(4000 tokens) or a big-budget model; the direct 1000-token route is best for
-short sessions.
+ parameters (ScaleDown accepts only `max_tokens`).
+- Unwraps the JSON envelope on the direct route and persists the parsed
+ `summary` (plus the host's `<read-files>`/`<modified-files>` block); on the
+ gateway route, which returns plain markdown, it persists that text. The raw
+ JSON is never persisted.
+- Refuses an inner `finish_reason: "length"` result on the direct route even
+ when the outer reason is `"stop"`; on the gateway the host's outer reason and
+ split-and-retry guard truncation (R-SUMMODEL-007/028).
 
 ### Trade-off
 
-On the direct route the summary is capped at 1000 tokens, noticeably terser than
-a large-budget summariser. The cap is shown in the picker (`out 1k`) and the
-probe reports the effective budget. ScaleDown offers a higher limit on request
-(neal@scaledown.ai); the OpenRouter route already provides 4000.
+The gateway advertises 4000 output tokens and the direct API hard-caps at 1000.
+Both are shown in the picker and the probe reports the effective budget.
+ScaleDown offers a higher direct limit on request (neal@scaledown.ai); the
+OpenRouter route already provides 4000 and is the only usable route on qi
+builds that stream compaction.
 
 ### Large sessions and the gateway chunker
 
@@ -274,14 +273,18 @@ only grows. Sending a 1M+ token span as one request is what produces a gateway
 `400` or `504`, so the gateway route no longer does that:
 
 - Each message keeps its boundary; tool calls and results are rendered as text
- inside user/assistant messages. The host sees N messages, so qi's own chunker,
+ inside plain user messages. The host sees N messages, so qi's own chunker,
  sequential folding, and split-and-retry run as they would for any other model.
-- The extension hands `compact()` a shaped `contextWindow` (default **200000**,
- override with `QI_SCALEDOWN_CHUNK_TOKENS`, clamped to [16000, registry window]),
- which makes qi chunk at roughly 80k tokens. This is request shaping only: the
- extension never chunks, retries, or calls the provider itself.
-- It never raises the window. The direct route keeps the single-message flatten
- and remains blocked on streaming hosts (see above).
+- Any message larger than half a chunk (a giant `read`/`repomix` output) is split
+ on newline boundaries into `[part i/n]` messages, so one huge tool result can
+ never form an unsplittable chunk.
+- The extension hands `compact()` a shaped `contextWindow` derived from qi's real
+ chunk formula (`floor(window * 0.4)`), targeting **48000 input tokens per
+ chunk** by default (`QI_SCALEDOWN_CHUNK_TOKENS` override, clamped to
+ [16000, registry ceiling]). This is request shaping only: the extension never
+ chunks, retries, or calls the provider itself.
+- It never raises the window, and the original preparation is never mutated.
+ The direct route keeps the single-message flatten and stays blocked.
 
 The first compaction of an already-huge session is therefore several sequential
 gateway requests (slow), and each chunk's summary must fit the 4k output budget.
@@ -293,8 +296,17 @@ the incremental span (previous summary + new messages), which its 4k output
 handles comfortably. The timeout warning says this too, and reports the failed
 span size and chunk window so the cause is visible.
 
-`/compact-model status` prints `ScaleDown gateway chunk window: <n> tokens` when
-a gateway ScaleDown model is effective.
+`/compact-model status` prints `ScaleDown gateway chunk target: <n> input
+tokens/chunk` when a gateway ScaleDown model is effective.
+
+**When the summariser fails:** if qi's `compactionModel` is the ScaleDown model
+itself (or a capability-blocked ref), returning to qi's built-in compaction
+would call that same model without the adapter. Instead, the extension runs one
+fallback `compact()` with the **session model** and the unmutated preparation,
+inside the same single-flight guard, and says so in the warning. Later
+compactions in that session keep recovering silently with the session model
+until you change `/compact-model`. Aborts still produce no notification and no
+fallback call.
 
 ### Error remedies
 
@@ -304,8 +316,25 @@ a gateway ScaleDown model is effective.
 | 402 | Insufficient credits | One warning; built-in compaction takes over |
 | 400 "Streaming is not supported" | Direct API rejects qi's streaming request | One warning naming the OpenRouter route; the ref is blocked for the session |
 | 422 | Malformed request body | One warning naming a compatibility problem |
-| 500 / 504 | Inference unavailable / timeout | One transient warning with the span size, chunk window, and the unsticking recipe (R-SUMMODEL-021) |
+| 500 / 504 | Inference unavailable / timeout | One transient warning with the span size, chunk target, and the unsticking recipe; recovers with the session model when the host ref is ScaleDown (R-SUMMODEL-021/035) |
+| 400 streaming (direct route) | ScaleDown direct rejects qi's streaming request | Refused at selection; an already-persisted ref recovers with the session model |
 | Inner `finish_reason: "length"` | Summary hit the cap | One warning; the summary is **not** persisted |
+
+## What gets summarised (active working window vs raw history)
+
+qi never re-summarises the whole lifetime transcript. `prepareCompaction()` walks
+back to the latest persisted `compaction` entry and builds
+`messagesToSummarize` from that entry's `firstKeptEntryId` to the next cut
+point. The previous summary is passed separately as `previousSummary`, the
+recent `keepRecentTokens` tail stays untouched, and the system prompt is never
+summarised or deleted. So after a successful compaction the next span is
+"previous summary + new messages".
+
+Failed compactions are the catch: nothing is persisted, so the span stays at the
+full un-compacted history and grows every turn. That is why a session can report
+a 1.2M-token working context even though successful compactions would keep it
+small, and why the unsticking recipe above starts with one successful
+compaction under a large-context model.
 
 ## Persisted state
 

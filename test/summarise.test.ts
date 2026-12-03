@@ -194,7 +194,7 @@ describe("handleSessionBeforeCompact", () => {
 		expect(context.notifications).toHaveLength(1);
 		expect(context.notifications[0]?.type).toBe("warning");
 		expect(context.notifications[0]?.message).toContain("generation hit the token cap");
-		expect(context.notifications[0]?.message).toContain("Falling back to the session model");
+		expect(context.notifications[0]?.message).toContain("Falling back to qi's built-in compaction");
 	});
 
 	it("never throws when compact() rejects with a non-Error value", async () => {
