@@ -266,6 +266,36 @@ a large-budget summariser. The cap is shown in the picker (`out 1k`) and the
 probe reports the effective budget. ScaleDown offers a higher limit on request
 (neal@scaledown.ai); the OpenRouter route already provides 4000.
 
+### Large sessions and the gateway chunker
+
+A session that has never compacted successfully keeps its entire transcript in
+the next `messagesToSummarize`; failed compactions persist nothing, so the span
+only grows. Sending a 1M+ token span as one request is what produces a gateway
+`400` or `504`, so the gateway route no longer does that:
+
+- Each message keeps its boundary; tool calls and results are rendered as text
+ inside user/assistant messages. The host sees N messages, so qi's own chunker,
+ sequential folding, and split-and-retry run as they would for any other model.
+- The extension hands `compact()` a shaped `contextWindow` (default **200000**,
+ override with `QI_SCALEDOWN_CHUNK_TOKENS`, clamped to [16000, registry window]),
+ which makes qi chunk at roughly 80k tokens. This is request shaping only: the
+ extension never chunks, retries, or calls the provider itself.
+- It never raises the window. The direct route keeps the single-message flatten
+ and remains blocked on streaming hosts (see above).
+
+The first compaction of an already-huge session is therefore several sequential
+gateway requests (slow), and each chunk's summary must fit the 4k output budget.
+
+**Unsticking a session that has never compacted:** select a large-context,
+non-ScaleDown model, run `/compact` once so a baseline summary is persisted, then
+switch back to `openrouter/scaledown/summarize`. From then on ScaleDown only sees
+the incremental span (previous summary + new messages), which its 4k output
+handles comfortably. The timeout warning says this too, and reports the failed
+span size and chunk window so the cause is visible.
+
+`/compact-model status` prints `ScaleDown gateway chunk window: <n> tokens` when
+a gateway ScaleDown model is effective.
+
 ### Error remedies
 
 | Response | Meaning | What happens |
@@ -274,7 +304,7 @@ probe reports the effective budget. ScaleDown offers a higher limit on request
 | 402 | Insufficient credits | One warning; built-in compaction takes over |
 | 400 "Streaming is not supported" | Direct API rejects qi's streaming request | One warning naming the OpenRouter route; the ref is blocked for the session |
 | 422 | Malformed request body | One warning naming a compatibility problem |
-| 500 / 504 | Inference unavailable / timeout | One transient warning (R-SUMMODEL-021) |
+| 500 / 504 | Inference unavailable / timeout | One transient warning with the span size, chunk window, and the unsticking recipe (R-SUMMODEL-021) |
 | Inner `finish_reason: "length"` | Summary hit the cap | One warning; the summary is **not** persisted |
 
 ## Persisted state

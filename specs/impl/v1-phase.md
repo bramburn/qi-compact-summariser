@@ -44,6 +44,8 @@
 | W-38 | Docs: unified selection, precedence, scope, reload caveat, rollback; 0.9.0 | W-37 | ADR-0010 | review |
 | W-39 | Gateway plain-text unwrapping (OpenRouter/Kilo strip the ScaleDown envelope); direct route stays fail-closed | W-33 | R-SUMMODEL-027 (AC1b) | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
 | W-40 | Direct-route streaming incompatibility: one actionable warning naming the OpenRouter route, ref blocked for the session | W-39 | ADR-0009 addendum, R-SUMMODEL-028 | `test/summarise-scaledown.test.ts` |
+| W-41 | Chunk-safe gateway shaping: per-message flatten, shaped `contextWindow` with `QI_SCALEDOWN_CHUNK_TOKENS`, direct route unchanged | W-40 | R-SUMMODEL-026 (AC1a/AC1b/AC6), ADR-0009 addendum 2 | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
+| W-42 | Span-size diagnostics in transient/truncation warnings and the gateway chunk window in `/compact-model status` | W-41 | R-SUMMODEL-021, ADR-0009 addendum 2 | `test/summarise-scaledown.test.ts`, `test/command.test.ts` |
 
 ## Verification strategy
 

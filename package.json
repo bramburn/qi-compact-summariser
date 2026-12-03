@@ -1,6 +1,6 @@
 {
 	"name": "@bramburn/qi-compact-summariser",
-	"version": "0.9.0",
+	"version": "0.9.1",
 	"description": "qi extension that summarises compaction context with a model of your choosing",
 	"type": "module",
 	"license": "MIT",

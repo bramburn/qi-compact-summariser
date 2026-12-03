@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.1] - 2026-12-06
+
+### Fixed
+
+- A large un-compacted span no longer goes to the OpenRouter/Kilo gateway as one giant request. The gateway route now flattens **per message** (boundaries and order preserved, tool calls/results rendered as text), so qi's chunker, sequential folding, and split-and-retry engage and a 1M+ span becomes several ~80k-token requests instead of one 400/504. The direct route keeps the single-message flatten and stays blocked (0.9.0). ADR-0009 addendum 2 records the host evidence (G1/G2/G3).
+- New `QI_SCALEDOWN_CHUNK_TOKENS` override and shaped `contextWindow` (default 200000, clamped to [16000, registry window]) for the gateway route. The extension still never chunks or retries itself.
+- Transient (500/504) and truncation warnings now report the failed span (messages, `tokensBefore`, chunk window) and, when no summary has ever been persisted, the unsticking recipe: compact once with a large-context non-ScaleDown model, then switch back.
+- `/compact-model status` reports the shaped gateway chunk window.
+
 ## [0.9.0] - 2026-12-06
 
 ### Changed (breaking)

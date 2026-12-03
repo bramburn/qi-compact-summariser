@@ -9,10 +9,11 @@
  *   Gateway: `max_completion_tokens` 4000, context 1,000,000,
  *   `supported_parameters: ["max_tokens"]` only (no temperature/thinking).
  *
- * Response: `choices[0].message.content` is a JSON string; the usable summary
- * is its parsed `summary` field. The inner `finish_reason: "length"` is the
- * authoritative truncation signal on EVERY route, even when the outer
- * chat-completion finish reason is "stop".
+ * Response: the direct API returns a JSON string; the usable summary is its
+ * parsed `summary` field, and the inner `finish_reason: "length"` is the
+ * authoritative truncation signal even when the outer finish reason is "stop".
+ * OpenRouter/Kilo strip the envelope and return plain markdown (W-39), so their
+ * truncation signal is the outer finish reason, enforced by the host.
  *
  * This module is formatting and validation only: no chunking, no retry, no
  * direct provider call (R-SUMMODEL-006, as amended by ADR-0009).
@@ -33,7 +34,51 @@ export interface ScaleDownModelLike {
 	provider?: string;
 	baseUrl?: string;
 	maxTokens?: number;
+	contextWindow?: number;
 	samplingParams?: unknown;
+}
+
+/**
+ * Gateway chunk target (ADR-0009 addendum 2). The gateway returns plain text
+ * (W-39), so the host's own chunker and outer truncation guard are sufficient
+ * and the single-message rule is only needed on the (blocked) direct route.
+ * qi derives its chunk budget as clamp(0.4 * contextWindow, 20k, 100k); this
+ * cap only shapes the request, it never chunks, retries, or calls a provider
+ * itself (R-SUMMODEL-006).
+ */
+export const SCALEDOWN_GATEWAY_CHUNK_WINDOW = 200_000;
+export const SCALEDOWN_CHUNK_ENV = "QI_SCALEDOWN_CHUNK_TOKENS";
+export const SCALEDOWN_MIN_CHUNK_WINDOW = 16_000;
+
+/**
+ * Effective window presented to `compact()` on the gateway route. The registry
+ * window is an upper bound: the result never exceeds it, and malformed or
+ * missing overrides fall back to the default.
+ */
+export function resolveGatewayChunkWindow(
+	model: ScaleDownModelLike,
+	env: string | undefined = process.env[SCALEDOWN_CHUNK_ENV],
+): number {
+	const advertised =
+		typeof model.contextWindow === "number" && model.contextWindow > 0
+			? model.contextWindow
+			: SCALEDOWN_GATEWAY_CHUNK_WINDOW;
+	const parsed = Number(env);
+	const requested =
+		typeof env === "string" && env.trim().length > 0 && Number.isFinite(parsed) && parsed > 0
+			? parsed
+			: SCALEDOWN_GATEWAY_CHUNK_WINDOW;
+	return Math.min(Math.max(Math.floor(requested), SCALEDOWN_MIN_CHUNK_WINDOW), advertised);
+}
+
+/**
+ * Shaped model for `compact()` on the gateway route. Only `contextWindow` is
+ * lowered, which is the single input qi's chunker reads:
+ * `budget = min(MAX_CHUNK_TOKENS, max(MIN_CHUNK_TOKENS, floor(window * 0.4)))`
+ * in `generateSummaryWithUsage()` (qi 0.85.2, ADR-0009 addendum 2, G2).
+ */
+export function shapeGatewayModel<T extends ScaleDownModelLike>(model: T): T {
+	return { ...model, contextWindow: resolveGatewayChunkWindow(model) };
 }
 
 /**
@@ -164,14 +209,84 @@ export function flattenTranscript(messages: readonly unknown[]): string {
 	return parts.join("\n\n");
 }
 
+type Preparation = SessionBeforeCompactEvent["preparation"];
+type HostMessage = Preparation["messagesToSummarize"][number];
+
+function gatewayTextMessages(message: unknown): { role: "user" | "assistant"; text: string } | undefined {
+	if (!isRecord(message)) return undefined;
+	const role = typeof message.role === "string" ? message.role : "unknown";
+	if (role === "system") return undefined;
+	if (role === "assistant") {
+		const parts: string[] = [];
+		const text = textOf(message.content);
+		if (text.trim().length > 0) parts.push(text);
+		parts.push(...toolCallLines(message));
+		const joined = parts.join("\n\n").trim();
+		return joined.length > 0 ? { role: "assistant", text: joined } : undefined;
+	}
+	if (role === "toolResult" || role === "tool") {
+		const text = textOf(message.content).trim();
+		if (text.length === 0) return undefined;
+		const name = typeof message.toolName === "string" ? message.toolName : "unknown";
+		return { role: "user", text: `[tool result: ${name}]\n${text}` };
+	}
+	const text = textOf(message.content ?? message.text).trim();
+	if (text.length === 0) return undefined;
+	return { role: "user", text: role === "user" ? text : `[${role}]\n${text}` };
+}
+
 /**
- * Shape the host preparation into one plain-text user message. Preserves
+ * Per-message flattening for the gateway route (ADR-0009 addendum 2): message
+ * count and order are preserved so qi's chunker and split-and-retry engage
+ * (`generateSummaryWithUsage()` skips chunking when `messages.length < 2`).
+ * Tool calls and tool results are rendered as text inside user/assistant
+ * messages; no `tool`/`toolResult` role survives, because ScaleDown rejects
+ * them. Empty messages are dropped, never merged.
+ */
+export function flattenMessagesForGateway(messages: readonly unknown[]): HostMessage[] {
+	const flattened: HostMessage[] = [];
+	for (const message of messages) {
+		const rendered = gatewayTextMessages(message);
+		if (!rendered) continue;
+		flattened.push({
+			role: rendered.role,
+			content: [{ type: "text", text: rendered.text }],
+			timestamp: isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : Date.now(),
+		} as unknown as HostMessage);
+	}
+	return flattened;
+}
+
+/**
+ * Preserve preparation semantics (kept-entry id, split-turn prefix, tokens,
+ * file ops) while replacing only the message arrays with their per-message
+ * gateway rendering. Unlike the direct route this keeps `isSplitTurn` and the
+ * turn prefix, because the host is free to chunk both.
+ */
+export function shapePreparationForGateway(
+	preparation: Preparation,
+	messages: HostMessage[],
+	turnPrefixMessages: HostMessage[],
+): Preparation {
+	return {
+		...preparation,
+		messagesToSummarize: messages,
+		turnPrefixMessages,
+		previousSummary: normalizePreviousSummary(preparation.previousSummary),
+	};
+}
+
+/**
+ * Shape the host preparation into one plain-text user message (DIRECT route
+ * only; the gateway uses `shapePreparationForGateway`). Preserves
  * `firstKeptEntryId`, `tokensBefore`, `fileOps`, and `settings` because the host
  * uses them for the result and the appended file-operation block (ADR-0009 G1).
  *
  * Deliberately one message: `generateSummaryWithUsage()` does not chunk a
  * single message, so exactly one ScaleDown envelope is produced and its inner
- * truncation can be validated for the whole summary.
+ * truncation can be validated for the whole summary. The direct route is
+ * blocked on qi builds that stream compaction (W-40), so in practice this shape
+ * exists for the API contract and for a future non-streaming host.
  */
 export function shapePreparationForPlainText(
 	preparation: SessionBeforeCompactEvent["preparation"],

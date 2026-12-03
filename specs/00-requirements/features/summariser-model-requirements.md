@@ -400,13 +400,18 @@ Priority: should
 Statement: When the host call fails with a transient provider error (HTTP
 502/503/504, timeout, connection reset), the single fallback warning names it as
 a provider timeout, states that qi's built-in compaction takes over, and
-suggests `/compact-model test` or a faster model. The return value stays
-`undefined`, exactly as in R-SUMMODEL-008.
+suggests `/compact-model test` or a faster model. It also reports the failed
+span (message count, `tokensBefore`, and the gateway chunk window when shaped),
+plus, when no summary has ever been persisted, the recovery recipe (compact
+once with a large-context non-ScaleDown model, then switch back). The return
+value stays `undefined`, exactly as in R-SUMMODEL-008.
 
 Acceptance criteria:
 
 - A `504` host failure emits one warning containing `504` and the built-in
  fallback, and returns `undefined`.
+- The warning includes the span size and shaped chunk window, and includes the
+ recovery sentence only when `previousSummary` is absent.
 - Non-transient failures keep the existing generic warning wording.
 
 Source: ADR 0006.
@@ -518,12 +523,21 @@ Source: ADR 0008.
 Priority: must
 
 Statement: A provider documented as unable to accept a general chat transcript
-may be used through an adapter that shapes the request around a single host
-`compact()` call. For ScaleDown this means flattening the preparation into one
-plain-text user message (no tool roles), clamping the output budget, and
-stripping unsupported sampling parameters. The adapter is formatting plus
-validation; the host still owns summarisation, file-op tracking, and the
-persistence guard.
+may be used through an adapter that shapes the request around the host's
+`compact()` call. For ScaleDown this means removing tool roles, clamping the
+output budget, and stripping unsupported sampling parameters. The adapter is
+formatting plus validation; the host still owns summarisation, chunking,
+file-op tracking, and the persistence guard.
+
+Shaping is route-aware. The DIRECT route flattens the whole preparation into one
+plain-text user message, because its JSON envelope carries an inner
+`finish_reason` that must cover the entire summary. The GATEWAY route returns
+plain text (R-SUMMODEL-027), so the single-message rule buys nothing there;
+instead each message keeps its boundary (tool calls/results rendered as text) so
+the host's chunker and split-and-retry engage, and the host is handed a shaped
+`contextWindow` (default 200000, `QI_SCALEDOWN_CHUNK_TOKENS` override, clamped
+to [16000, registry window]) so chunk sizes stay gateway-friendly. The extension
+still never chunks, retries, or calls a provider itself.
 
 Output budget is route-aware. The direct ScaleDown API
 (`api.scaledown.ai`) hard-caps `max_tokens` at 1000. Gateway routes
@@ -534,8 +548,12 @@ those routes and is never raised by this extension.
 Acceptance criteria:
 
 - AC1: With a ScaleDown model selected, the preparation passed to `compact()`
- contains no `tool`- or `toolResult`-role message and a single user message
- holding the flattened transcript.
+ contains no `tool`- or `toolResult`-role message.
+- AC1a: On the direct route it is a single user message holding the flattened
+ transcript.
+- AC1b: On the gateway route message count and order are preserved (minus
+ system/empty messages) and the shaped `contextWindow` is <= the registry
+ window.
 - AC2: For the direct route, `max_tokens` reaching the provider is <= 1000 and
  the forwarded `summaryMaxTokens` is <= 1000.
 - AC3: For a gateway route with registry `maxTokens` 4000, 4000 is forwarded
@@ -543,6 +561,9 @@ Acceptance criteria:
 - AC4: Non-adapter models' `compact()` arguments are unchanged (pinned by a
  test).
 - AC5: An empty flattened transcript causes no host call and no notification.
+- AC6: The shaped window defaults to 200000, honours a finite
+ `QI_SCALEDOWN_CHUNK_TOKENS`, clamps to at least 16000, never exceeds the
+ registry window, and falls back to the default for malformed values.
 
 Source: ADR 0009.
 
