@@ -5,21 +5,20 @@ import type { Component, TUI } from "@bramburn/qi-tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * Command-level coverage for the host-selector path. Only `src/config.ts` is mocked, so
- * persistence cannot touch a real agent dir; the host model selector is the real one.
+ * Command-level coverage for the host-selector path. The qi settings writer is
+ * mocked, so nothing touches a real agent dir; the host model selector is the
+ * real one.
  */
-vi.mock("../src/config.ts", () => ({
-	STATE_VERSION: 1,
-	loadSelection: async () => ({ state: { version: 1, provider: null, modelId: null, selectedAt: null } }),
-	saveSelection: vi.fn(async () => {}),
-	clearSelection: vi.fn(async () => {}),
+const { writeHostSpy } = vi.hoisted(() => ({ writeHostSpy: vi.fn(async () => ({ ok: true })) }));
+vi.mock("../src/host-setting.ts", () => ({
+	readHostCompactionModel: () => undefined,
+	writeHostCompactionModel: writeHostSpy,
 }));
 
 const { handleCompactModelCommand } = await import("../src/command.ts");
 const { collectCandidates } = await import("../src/candidates.ts");
 const { createSummariserSession } = await import("../src/session.ts");
 const { ModelPickerComponent } = await import("../src/picker.ts");
-const { saveSelection } = await import("../src/config.ts");
 const { fakeContext, fakeModel, fakeRegistry } = await import("./helpers.ts");
 
 const summariser = fakeModel("cheap-provider", "big-output", { maxTokens: 64_000 });
@@ -76,11 +75,12 @@ function setup(models: Model<Api>[], options: { withRuntime?: boolean } = {}) {
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	writeHostSpy.mockResolvedValue({ ok: true });
 	initTheme("dark", false);
 });
 
 describe("/compact-model with a host model runtime", () => {
-	it("opens qi's own model selector and stores the picked model", async () => {
+	it("opens qi's own model selector and writes the picked model to qi settings", async () => {
 		const { context, session, component } = setup([summariser]);
 
 		const run = handleCompactModelCommand("", context.ctx as ExtensionCommandContext, session);
@@ -89,8 +89,11 @@ describe("/compact-model with a host model runtime", () => {
 		selector!.handleInput("\r");
 		await run;
 
-		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
-		expect(saveSelection).toHaveBeenCalledWith("cheap-provider", "big-output");
+		expect(writeHostSpy).toHaveBeenCalledWith(expect.anything(), {
+			provider: "cheap-provider",
+			modelId: "big-output",
+		});
+		expect(session.selection).toBeUndefined();
 		expect(context.notifications[0]?.message).toContain("cheap-provider/big-output");
 	});
 
@@ -105,7 +108,7 @@ describe("/compact-model with a host model runtime", () => {
 		await run;
 
 		expect(session.selection).toBeUndefined();
-		expect(saveSelection).not.toHaveBeenCalled();
+		expect(writeHostSpy).not.toHaveBeenCalled();
 	});
 
 	it("changes nothing when the host selector is cancelled", async () => {
@@ -116,7 +119,7 @@ describe("/compact-model with a host model runtime", () => {
 		await run;
 
 		expect(session.selection).toBeUndefined();
-		expect(saveSelection).not.toHaveBeenCalled();
+		expect(writeHostSpy).not.toHaveBeenCalled();
 		expect(context.notifications).toHaveLength(0);
 	});
 });
@@ -131,6 +134,9 @@ describe("/compact-model without a host model runtime", () => {
 		picker!.handleInput("\r");
 		await run;
 
-		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
+		expect(writeHostSpy).toHaveBeenCalledWith(expect.anything(), {
+			provider: "cheap-provider",
+			modelId: "big-output",
+		});
 	});
 });

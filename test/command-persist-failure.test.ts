@@ -49,7 +49,7 @@ describe("write-through failure", () => {
 
 		const warnings = ctx.notifications.filter((n) => n.type === "warning");
 		expect(warnings).toHaveLength(1);
-		expect(warnings[0]?.message).toContain("could not persist it");
+		expect(warnings[0]?.message).toContain("Could not write qi settings");
 		expect(warnings[0]?.message).toContain("this session only");
 		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 	});
