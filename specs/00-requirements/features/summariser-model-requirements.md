@@ -506,3 +506,94 @@ Acceptance criteria:
 - AC5: Pre-call failures never leave `session.flight` set.
 
 Source: ADR 0008.
+
+## R-SUMMODEL-026: Capability-limited provider adapters
+
+Priority: must
+
+Statement: A provider documented as unable to accept a general chat transcript
+may be used through an adapter that shapes the request around a single host
+`compact()` call. For ScaleDown this means flattening the preparation into one
+plain-text user message (no tool roles), clamping the output budget, and
+stripping unsupported sampling parameters. The adapter is formatting plus
+validation; the host still owns summarisation, file-op tracking, and the
+persistence guard.
+
+Output budget is route-aware. The direct ScaleDown API
+(`api.scaledown.ai`) hard-caps `max_tokens` at 1000. Gateway routes
+(OpenRouter/Kilo) advertise a larger limit (4000 at the time of writing) and
+accept only `max_tokens`; the registry-advertised budget is the upper bound on
+those routes and is never raised by this extension.
+
+Acceptance criteria:
+
+- AC1: With a ScaleDown model selected, the preparation passed to `compact()`
+ contains no `tool`- or `toolResult`-role message and a single user message
+ holding the flattened transcript.
+- AC2: For the direct route, `max_tokens` reaching the provider is <= 1000 and
+ the forwarded `summaryMaxTokens` is <= 1000.
+- AC3: For a gateway route with registry `maxTokens` 4000, 4000 is forwarded
+ (not clamped to 1000); a higher advertised value is passed through unchanged.
+- AC4: Non-adapter models' `compact()` arguments are unchanged (pinned by a
+ test).
+- AC5: An empty flattened transcript causes no host call and no notification.
+
+Source: ADR 0009.
+
+## R-SUMMODEL-027: ScaleDown response unwrapping
+
+Priority: must
+
+Statement: ScaleDown returns a JSON string in `choices[0].message.content`
+carrying `{summary, finish_reason, notice, ...}`. The persisted summary is the
+parsed `summary` string (plus any host-appended file-operation block), never the
+raw envelope. Malformed or non-JSON content fails closed: one warning and no
+compaction, so R-SUMMODEL-007 still holds.
+
+Acceptance criteria:
+
+- AC1: A documented example envelope yields exactly its `summary` value.
+- AC2: The host-appended `<read-files>`/`<modified-files>` suffix is preserved
+ after unwrapping.
+- AC3: Non-JSON, `{}`, `{summary: ""}`, and `{summary: 42}` each produce one
+ warning and `undefined`.
+
+Source: ADR 0009.
+
+## R-SUMMODEL-028: Inner truncation is truncation
+
+Priority: must
+
+Statement: ScaleDown can report `finish_reason: "length"` inside its JSON
+envelope while the outer chat-completion `finish_reason` is `"stop"`. The
+extension treats the inner value as authoritative on every route and refuses to
+return the compaction, because the host's outer guard cannot see it.
+
+Acceptance criteria:
+
+- AC1: Outer `"stop"` plus inner `"length"` returns `undefined` and emits one
+ warning naming the cap.
+- AC2: No compaction entry is persisted.
+- AC3: The same rejection applies on direct and gateway routes regardless of the
+ advertised budget.
+
+Source: ADR 0009.
+
+## R-SUMMODEL-029: ScaleDown error mapping
+
+Priority: should
+
+Statement: ScaleDown status codes map to one actionable warning each: 402
+(insufficient credits) to a billing class, 400 "no input text" and 422
+(malformed body) to a request class, 500/504 to the existing transient class
+(R-SUMMODEL-021). Every path returns `undefined`.
+
+Acceptance criteria:
+
+- AC1: 402 produces one credits warning and no compaction.
+- AC2: 422 produces one malformed-request warning.
+- AC3: 500/504 keeps the transient wording from R-SUMMODEL-021.
+- AC4: An empty flatten result is prevented before the call, so the 400 "no
+ input text" path is unreachable in normal operation.
+
+Source: ADR 0009.

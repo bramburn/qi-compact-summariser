@@ -72,3 +72,7 @@ settings are written, so nothing else needs reverting.
 | W-27 | Capability abstention: per-session blocked refs, one actionable warning, qi-setting advisory, tool-laden `/compact-model test` probe | W-26 | R-SUMMODEL-024 | `test/summarise-capability.test.ts`, `test/command.test.ts` |
 | W-28 | Proactive threshold watcher and turn gate (`src/proactive.ts`, `turn_end`/`turn_start`) with bounded wait and inert paths | W-27 | R-SUMMODEL-022, R-SUMMODEL-023 | `test/proactive.test.ts` |
 | W-29 | State v3 with optional `proactiveThreshold`, lazy v2 to v3 migration and merge-gated explicit migration | W-28 | ADR-0007, ADR-0008 | `test/config-migration-v3.test.ts`, `test/config.test.ts` |
+| W-30 | ScaleDown adapter detection, route classification, transcript flattening, request shaping | W-29 | R-SUMMODEL-026 | `test/scaledown.test.ts` |
+| W-31 | Response unwrapping with host file-op suffix preservation and fail-closed parsing | W-30 | R-SUMMODEL-027 | `test/scaledown.test.ts` |
+| W-32 | Route-aware output budget (direct 1000, gateway registry-advertised) and options sanitising | W-31 | R-SUMMODEL-026, R-SUMMODEL-029 | `test/scaledown.test.ts`, `test/candidates.test.ts` |
+| W-33 | Hook integration inside the flight: single host call, inner-length rejection, route-aware warnings, billing/request error classes | W-32 | R-SUMMODEL-027, R-SUMMODEL-028, R-SUMMODEL-029 | `test/summarise-scaledown.test.ts`, `test/errors.test.ts` |
