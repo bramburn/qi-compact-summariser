@@ -13,6 +13,7 @@
 import type { ExtensionAPI } from "@bramburn/qi-coding-agent";
 import { collectCandidates } from "./src/candidates.ts";
 import { getArgumentCompletions, handleCompactModelCommand } from "./src/command.ts";
+import { handleTurnEnd, handleTurnStart, settleProactive } from "./src/proactive.ts";
 import { createSummariserSession, hydrateSessionState } from "./src/session.ts";
 import { handleSessionBeforeCompact } from "./src/summarise.ts";
 
@@ -35,4 +36,11 @@ export default function qiCompactSummariser(qi: ExtensionAPI): void {
 	});
 
 	qi.on("session_before_compact", (event, ctx) => handleSessionBeforeCompact(event, ctx, session));
+
+	// Proactive threshold compaction and the deliberate turn pause
+	// (R-SUMMODEL-022/023, ADR-0008). Both are inert with no selection.
+	qi.on("turn_end", (_event, ctx) => handleTurnEnd(ctx, session));
+	qi.on("turn_start", (_event, ctx) => handleTurnStart(ctx, session));
+	qi.on("session_compact", () => settleProactive(session));
+	qi.on("session_compact_failed", () => settleProactive(session));
 }

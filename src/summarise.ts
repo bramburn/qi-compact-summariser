@@ -25,6 +25,7 @@ import { planSummariser, type SummariserPlan, sameModel } from "./effective.ts";
 import { capabilityProviderName, classifyCompactionError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlight, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
+import { settleProactive } from "./proactive.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -232,6 +233,8 @@ export async function handleSessionBeforeCompact(
 	};
 	session.flight = flight;
 	debugLog(`flight ${key}/${kind}: created`);
+	// The proactive turn gate may be waiting for the summariser call to start.
+	settleProactive(session);
 
 	try {
 		const result = await deps.compact(
@@ -303,5 +306,6 @@ export async function handleSessionBeforeCompact(
 			session.flight = undefined;
 			debugLog(`flight ${key}: cleared`);
 		}
+		settleProactive(session);
 	}
 }

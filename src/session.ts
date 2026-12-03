@@ -42,6 +42,15 @@ export interface SummariserSession {
 	warnedCapability?: boolean;
 	/** qi-compactionModel capability advisory already shown in this session. */
 	warnedHostCapability?: boolean;
+	/**
+	 * Deferred for a pending proactive compaction (R-SUMMODEL-022/023). Settled
+	 * when the summariser call starts/settles or the host reports a result.
+	 */
+	proactiveWait?: { promise: Promise<void>; resolve: () => void };
+	/** Usage ratio of the last proactive notice, for the 5-point band. */
+	proactiveNotifiedAt?: number;
+	/** Persisted proactive threshold (state v3); env overrides it. */
+	proactiveThreshold?: number;
 }
 
 export function createSummariserSession(): SummariserSession {
