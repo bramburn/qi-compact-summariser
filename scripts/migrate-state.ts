@@ -1,8 +1,8 @@
 /**
- * One-time v1 -> v2 state-file migration (ADR-0007).
+ * One-time v1/v2 -> v3 state-file migration (ADR-0007/0008).
  *
  * RUN ONLY FROM THE MAIN REPO CHECKOUT AFTER MERGE.
- * Safe to re-run: reports "already-v2" / "missing" without writing.
+ * Safe to re-run: reports "already-v3" / "missing" without writing.
  */
 
 import { homedir } from "node:os";

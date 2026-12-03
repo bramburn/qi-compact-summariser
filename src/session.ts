@@ -86,12 +86,18 @@ export async function hydrateSessionState(session: SummariserSession, ctx: Exten
 		ctx.ui.notify(loaded.problem, "warning");
 	}
 
-	if (loaded.migratedFrom === 1 && !session.reportedMigration) {
+	if (loaded.migratedFrom !== undefined && !session.reportedMigration) {
 		session.reportedMigration = true;
-		ctx.ui.notify("Compaction summariser state upgraded to version 2 (ADR-0007).", "info");
+		ctx.ui.notify(
+			`Compaction summariser state upgraded to version 3 (was version ${loaded.migratedFrom}; ADR-0007).`,
+			"info",
+		);
 	}
 
 	if (loaded.state.selection) {
 		session.selection = loaded.state.selection;
+	}
+	if (loaded.state.proactiveThreshold !== undefined) {
+		session.proactiveThreshold = loaded.state.proactiveThreshold;
 	}
 }

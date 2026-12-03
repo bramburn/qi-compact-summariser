@@ -27,7 +27,7 @@ beforeEach(async () => {
 describe("selection state", () => {
 	it("reports no selection when the file is absent", async () => {
 		const loaded = await loadSelection();
-		expect(loaded.state).toEqual({ version: 2, selection: null, updatedAt: new Date(0).toISOString() });
+		expect(loaded.state).toEqual({ version: 3, selection: null, updatedAt: new Date(0).toISOString() });
 		expect(loaded.problem).toBeUndefined();
 		expect(loaded.migratedFrom).toBeUndefined();
 		expect(existsSync(getStatePath())).toBe(false);
