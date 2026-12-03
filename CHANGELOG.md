@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.9.0] - 2026-12-06
+
+### Changed (breaking)
+
+- qi's `compactionModel` setting is now the single source of truth (R-SUMMODEL-030..033, ADR-0010). `/compact-model` writes it through the documented `SettingsManager.setCompactionModel()` API instead of persisting an extension-owned selection.
+- The setting is **global**: a selection applies to every session on the machine, not just the current project. Running sessions pick it up after `/reload` or restart; new sessions use it immediately.
+- The extension only intercepts compaction for a session-only write-failure fallback, a resolvable `QI_COMPACT_MODEL`, or a ScaleDown adapter model in qi's setting. Every other case abstains so qi owns compaction (`replayPrefix`, host credentials).
+- `/compact-model host` / `clear` / `reset` clear qi's setting (compaction falls back to each session's model); they no longer clear a second extension selection.
+- `status` reports one persisted argument, the env override, any session-only fallback, and the effective winner.
+
+### Added
+
+- State v4 (`{ version: 4, selection: null, proactiveThreshold?, updatedAt }`) with a lazy, merge-gated v3 -> v4 import. A v3 selection is imported only when qi has no setting; an existing setting wins. A failed settings write leaves the v3 file untouched and retries on the next load.
+- `bun run migrate-state` outcomes: `missing`, `already-v4`, `migrated`, `imported`, `superseded`, `import-failed`, `quarantined`.
+- Byte-identical `state.json.v3.bak` and README rollback instructions for the imported global key.
+
+### Fixed
+
+- A corrupt or unreadable global settings file is detected before writing (pre-drain) and after `flush()` (post-drain), so `/compact-model` never reports a write that silently did nothing.
+
 ## [0.8.0] - 2026-12-03
 
 ### Added

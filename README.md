@@ -44,11 +44,11 @@ without changing the model the conversation runs on.
 
 ## Relationship to qi's built-in `compactionModel` setting
 
-Recent qi builds already ship a `compactionModel` setting, configured from
-`/settings` -> **Compaction model**. If you are on one of those builds and the
-settings submenu is enough, use it and skip this extension.
-
-This extension adds, for releases where that setting is absent or awkward:
+qi's `compactionModel` setting is the single source of truth for the summariser
+model (ADR-0010). `/compact-model` writes it through the documented
+`SettingsManager` API; the extension no longer keeps its own persisted
+selection. If you are on a qi build with the settings submenu, `/settings` ->
+**Compaction model** and `/compact-model` edit the same key.
 
 | Capability | Built-in `compactionModel` | This extension |
 | --- | --- | --- |
@@ -57,31 +57,33 @@ This extension adds, for releases where that setting is absent or awkward:
 | Inspect the effective selection and source | no | `/compact-model status` |
 | Send one probe request | no | `/compact-model test` |
 | Non-interactive override | no | `QI_COMPACT_MODEL` env var |
-| Where the selection is stored | qi `settings.json` | extension-owned state file |
+| Where the selection is stored | qi `settings.json` (global) | same key, written with the documented API |
+| ScaleDown request shaping | no | yes, the adapter intercepts (ADR-0009) |
 
-Both can be present at once. The extension reconciles them instead of silently
-overriding qi:
+Because the key is global, a selection applies to **every session on the
+machine**, not just this project or this conversation. The success message says
+so. qi caches settings per session, so a running session keeps the previous
+value until `/reload` or a restart; new sessions use the new value immediately.
 
-| Extension selection | qi `compactionModel` | What summarises |
-| --- | --- | --- |
-| set | absent | the extension selection |
-| set | same model | qi - the extension abstains, preserving `replayPrefix` |
-| set | different model | the extension selection, with one advisory per session |
-| absent | set | qi's `compactionModel` |
-| absent | absent | the session model |
+The extension only intercepts compaction in three cases: a session-only
+fallback (after a failed settings write), a resolvable `QI_COMPACT_MODEL`
+override, or a `compactionModel` that resolves to a ScaleDown adapter model.
+Everything else is left to qi's built-in path, including its `replayPrefix`
+optimisation and host credentials.
 
-Set one argument, not two. If you already use qi's setting, run
-`/compact-model host` to clear this extension's selection and defer to it.
+Set one argument, not two: there is no longer an extension selection to
+reconcile. `/compact-model host` (or `clear`) clears the qi setting, so
+compaction uses each session's own model.
 
 ## Usage
 
 ```
 /compact-model                 open qi's model selector
 /compact-model <query>         fuzzy match; a unique hit is selected directly
-/compact-model status both arguments, their sources, and the effective model
+/compact-model status the persisted setting, env override, and effective model
 /compact-model list            browse candidates
-/compact-model host defer to qi's built-in compaction model
-/compact-model clear drop the extension selection
+/compact-model host clear qi's compaction model (use the session model)
+/compact-model clear alias for host
 /compact-model test one tiny request through the effective model
 ```
 
@@ -114,7 +116,7 @@ and the same availability rule - it lists the models qi considers available.
 ```
 
 Type to filter, arrow keys to move, Enter to select, Escape to cancel without
-changing the persisted selection. `/compact-model <query>` opens the same
+changing the persisted setting. `/compact-model <query>` opens the same
 selector with the query already typed, exactly like `/model <query>`.
 
 The selector is opened with the host's `skipHeaderWrite` flag, so picking a
@@ -179,15 +181,16 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
 
 ### Resolution order
 
-1. The selection made by `/compact-model` in this session.
+1. A session-only fallback: the model you picked when the qi settings write
+ failed (never persisted; dies with the session).
 2. `QI_COMPACT_MODEL=<provider>/<modelId>` (or a bare `<modelId>`).
-3. The persisted selection in
- `<agentDir>/extensions/qi-compact-summariser/state.json`.
-4. qi's built-in `compactionModel` setting when the extension has no selection.
- If the extension selection equals it, the extension abstains so qi performs
- compaction with its own path.
-5. Nothing - compaction uses the session model, exactly as if the extension
- were not installed.
+3. qi's `compactionModel` setting, **but only when it resolves to a ScaleDown
+ adapter model**; the adapter must shape the request (ADR-0009).
+4. Nothing - compaction uses the session model through qi's built-in path,
+ exactly as if the extension were not installed.
+
+A non-adapter `compactionModel` is always host-owned, even when resolvable. A
+different fallback or env override produces one advisory per session.
 
 `<agentDir>` is qi's agent directory: `~/.qi/agent` by default, or
 `$QI_CODING_AGENT_DIR` when set.
@@ -267,33 +270,43 @@ probe reports the effective budget. ScaleDown offers a higher limit on request
 
 ## Persisted state
 
-The selection survives process restarts in
-`<agentDir>/extensions/qi-compact-summariser/state.json`. The file is a
-versioned v3 document (`{ version: 3, selection, proactiveThreshold?,
-updatedAt }`) written and read with `node:fs/promises`, so persistence behaves
-identically under Bun and Node >= 22.19 (ADR-0007/0008).
+The extension's state file at
+`<agentDir>/extensions/qi-compact-summariser/state.json` no longer stores a
+selection. It is a versioned v4 document
+(`{ version: 4, selection: null, proactiveThreshold?, updatedAt }`) written and
+read with `node:fs/promises`, so persistence behaves identically under Bun and
+Node >= 22.19 (ADR-0007/0008/0010).
 
-- Writes are atomic: a sibling temp file is renamed over the target, so a crash
- never leaves a half-written state file.
-- Reads are total: malformed JSON, an unknown version, or an invalid selection
- is moved aside as `state.json.corrupt-<timestamp>` and treated as "no
- selection". A broken file never blocks compaction.
-- A v1 or v2 file is upgraded lazily on load. The original bytes are kept once
- in `state.json.v1.bak` / `state.json.v2.bak`; loading again never rewrites a
- v3 file. The v3 migration adds an optional `proactiveThreshold` (ADR-0008).
-- `/compact-model` selections are written through before success is reported. If
- the write fails, the choice still applies to the current session and the
- warning says so.
+- Reads are total: malformed JSON, an unknown version, or a non-null v4
+ selection is moved aside as `state.json.corrupt-<timestamp>` and treated as an
+ empty state. A broken file never blocks compaction.
+- A v1, v2, or v3 file is upgraded lazily on load. The original bytes are kept
+ once in `state.json.v1.bak` / `.v2.bak` / `.v3.bak`.
+- A v3 selection is imported into qi's `compactionModel` **once** (ADR-0010). An
+ existing qi setting always wins and is never overwritten; the extension
+ selection is discarded with one notice. A failed settings write leaves the v3
+ file untouched, uses the selection for that session only, and retries on the
+ next load.
+- A v4 file with `selection: null` is never rewritten.
 
-To run the v1/v2 -> v3 migration explicitly after upgrading (safe to re-run):
+To run the migration explicitly after upgrading (safe to re-run), from the
+**main checkout after merge**:
 
 ```bash
 bun run migrate-state
 ```
 
-It reports `missing`, `already-v3`, `migrated`, or `quarantined`, and never
-creates a file when none exists. The script is not shipped in the npm package;
-lazy migration already covers normal use.
+It reports `missing`, `already-v4`, `migrated`, `imported`, `superseded`,
+`import-failed`, or `quarantined`, and never creates a file when none exists.
+The script is not shipped in the npm package; lazy migration covers normal use.
+
+### Rollback
+
+The only qi key this extension writes is the top-level `compactionModel` in the
+**global** settings file (`<agentDir>/settings.json`). To roll back past the v3
+import, clear that key in qi's settings (or with `/compact-model clear`) and
+restore the state backup you need. Restoring a backup alone is not enough: the
+cleared key prevents the host from continuing to use the imported model.
 
 ## Behaviour guarantees
 
@@ -348,7 +361,7 @@ The host already starts a background compaction at its own
 the summary has time to be ready before the hard context limit
 (R-SUMMODEL-022/023, ADR-0008):
 
-- At the end of a turn, when an extension selection is effective and context
+- At the end of a turn, when the extension intercepts compaction and context
  usage reaches the threshold (default 0.75), the extension asks the host for one
  background compaction and shows: `Context at NN% - pausing to summarise with
  <ref> before the limit.`
@@ -364,9 +377,9 @@ Tuning:
 - The env var overrides a persisted `proactiveThreshold` in `state.json`. There
  is no slash command for it yet; use the env var.
 
-Proactive compaction is completely inert when no extension selection resolves,
-when you have deferred to qi (`/compact-model host`), when the summariser is
-capability-blocked, or when it is off. In those cases qi's own threshold
+Proactive compaction is completely inert when the extension is not intercepting
+(a non-adapter qi setting, no setting, or `/compact-model host`), when the
+summariser is capability-blocked, or when it is off. In those cases qi's own threshold
 compaction behaves exactly as if this extension were absent.
 
 **Known limitations (ADR-0008):** the extension cannot change qi's own
