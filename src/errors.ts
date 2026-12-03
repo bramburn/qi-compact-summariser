@@ -15,13 +15,15 @@
  * - transient is the gateway/timeout family (R-SUMMODEL-021).
  */
 
-export type CompactionErrorClass = "abort" | "transient" | "capability" | "length" | "other";
+export type CompactionErrorClass = "abort" | "transient" | "capability" | "billing" | "request" | "length" | "other";
 
 const ABORT = /\bAbortError\b|operation was aborted|was aborted|aborted\b/i;
 const CAPABILITY = /\b4\d\d\b[^\n]*tool (calls|messages)|tool (calls|messages)[^\n]*not supported/i;
+const BILLING = /\b402\b|insufficient (?:credit|credits|balance|quota)|payment required/i;
+const REQUEST = /\b422\b|invalid request body|malformed (?:request|body)|no input text/i;
 const LENGTH = /hit the token cap|stopReason.*length|summary is incomplete/i;
 const TRANSIENT =
-	/\b50[234]\b|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
+	/\b50[0234]\b|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -31,6 +33,8 @@ export function classifyCompactionError(error: unknown): CompactionErrorClass {
 	const text = errorText(error);
 	if (ABORT.test(text)) return "abort";
 	if (CAPABILITY.test(text)) return "capability";
+	if (BILLING.test(text)) return "billing";
+	if (REQUEST.test(text)) return "request";
 	if (LENGTH.test(text)) return "length";
 	if (TRANSIENT.test(text)) return "transient";
 	return "other";

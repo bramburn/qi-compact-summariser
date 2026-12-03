@@ -137,6 +137,29 @@ describe("buildSelectOptions", () => {
 	});
 });
 
+describe("ScaleDown route-aware display budget", () => {
+	it("shows the direct-route hard cap instead of the advertised value", () => {
+		const model = fakeModel("scaledown", "summarize-1", {
+			baseUrl: "https://api.scaledown.ai/v1",
+			maxTokens: 8_192,
+		});
+		const [candidate] = collectCandidates(fakeRegistry({ models: [model] }).registry);
+		expect(candidate?.maxTokens).toBe(1000);
+		expect(candidate?.detail).toContain("out 1k");
+		expect(summaryBudget(model, {})).toBe(1000);
+	});
+
+	it("keeps the gateway-advertised budget", () => {
+		const model = fakeModel("openrouter", "scaledown/summarize", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			maxTokens: 4_000,
+		});
+		const [candidate] = collectCandidates(fakeRegistry({ models: [model] }).registry);
+		expect(candidate?.maxTokens).toBe(4_000);
+		expect(summaryBudget(model, {})).toBe(4_000);
+	});
+});
+
 describe("summaryBudget", () => {
 	it("is capped by the model output budget", () => {
 		expect(summaryBudget(fakeModel("a", "small", { maxTokens: 4_000 }), {})).toBe(4_000);

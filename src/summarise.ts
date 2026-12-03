@@ -26,6 +26,16 @@ import { capabilityProviderName, classifyCompactionError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlight, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
 import { settleProactive } from "./proactive.ts";
+import {
+	flattenTranscript,
+	isScaleDownSummariser,
+	resolveScaleDownBudget,
+	type ScaleDownRoute,
+	scaleDownRoute,
+	shapePreparationForPlainText,
+	shapeScaleDownModel,
+	unwrapScaleDownSummary,
+} from "./providers/scaledown.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -55,6 +65,38 @@ function sanitizeHeaders(headers: ProviderHeaders | undefined): Record<string, s
 		if (value !== null) result[key] = value;
 	}
 	return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/**
+ * Validate and unwrap one ScaleDown result (R-SUMMODEL-027/028, ADR-0009).
+ * Fails closed: a malformed or inner-length result is never returned to the
+ * host, so R-SUMMODEL-007 holds even when the outer finish reason is "stop".
+ */
+function acceptScaleDownResult(
+	result: CompactionResult,
+	ctx: ExtensionContext,
+	ref: string,
+	route: ScaleDownRoute,
+	budget: number,
+): CompactionResult | undefined {
+	const unwrapped = unwrapScaleDownSummary(result.summary);
+	if (!unwrapped.ok) {
+		ctx.ui.notify(
+			`ScaleDown summariser ${ref} returned a response the adapter could not read (${unwrapped.reason}). Falling back to qi's built-in compaction.`,
+			"warning",
+		);
+		return undefined;
+	}
+	if (unwrapped.truncated) {
+		const warning =
+			route === "direct"
+				? `ScaleDown summary hit the 1000-token direct-API cap and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction. A higher limit is available from ScaleDown (neal@scaledown.ai), or select the OpenRouter route via /compact-model.`
+				: `ScaleDown summary hit this route's output cap (advertised ${budget} tokens; the upstream may cap lower) and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction.`;
+		ctx.ui.notify(warning, "warning");
+		return undefined;
+	}
+	debugLog(`scaledown ${route}: unwrapped summary (${unwrapped.summary.length} chars)`);
+	return { ...result, summary: unwrapped.summary };
 }
 
 function reportStateProblemOnce(session: SummariserSession, ctx: ExtensionContext, problem: string | undefined): void {
@@ -169,6 +211,40 @@ export async function handleSessionBeforeCompact(
 
 	const settings: SummariserSettings = await loadSummariserSettings(ctx.cwd).catch(() => ({}));
 
+	// --- provider adapter (R-SUMMODEL-026..029, ADR-0009) ---
+	// ScaleDown accepts only system + one user message. Flattening is request
+	// formatting, not summarisation logic: the host still performs the call and
+	// owns file-op tracking and persistence.
+	const scaleDown = isScaleDownSummariser({
+		id: modelId,
+		provider,
+		baseUrl: model.baseUrl,
+		maxTokens: model.maxTokens,
+	});
+	let callPreparation = event.preparation;
+	let callModel = model;
+	let callThinking: Parameters<typeof hostCompact>[6] = settings.summaryThinking ?? "off";
+	let callSummaryMaxTokens = settings.summaryMaxTokens;
+	let scaleDownBudget: number | undefined;
+	let scaleDownRouteKind: ScaleDownRoute | undefined;
+	if (scaleDown) {
+		const flattened = flattenTranscript([
+			...event.preparation.messagesToSummarize,
+			...event.preparation.turnPrefixMessages,
+		]);
+		if (flattened.trim().length === 0) {
+			debugLog(`hook: ${ref} flatten produced no text; abstaining`);
+			return undefined;
+		}
+		scaleDownBudget = resolveScaleDownBudget(model);
+		scaleDownRouteKind = scaleDownRoute(model);
+		callPreparation = shapePreparationForPlainText(event.preparation, flattened);
+		callModel = shapeScaleDownModel(model);
+		callThinking = "off";
+		callSummaryMaxTokens = Math.min(settings.summaryMaxTokens ?? scaleDownBudget, scaleDownBudget);
+		debugLog(`hook: scaledown route=${scaleDownRouteKind} budget=${scaleDownBudget}`);
+	}
+
 	// --- single-flight guard (R-SUMMODEL-019/020/025, ADR-0006) ---
 	// Everything from here to the flight assignment is synchronous, so two
 	// concurrent invocations cannot both create a flight.
@@ -238,26 +314,31 @@ export async function handleSessionBeforeCompact(
 
 	try {
 		const result = await deps.compact(
-			event.preparation,
-			model,
+			callPreparation,
+			callModel,
 			auth.apiKey,
 			sanitizeHeaders(auth.headers),
 			event.customInstructions,
 			event.signal,
-			settings.summaryThinking ?? "off",
+			callThinking,
 			undefined, // streamFn: use the host default
 			auth.env,
 			undefined, // retry: use the host default policy
 			undefined, // callbacks
 			false, // replayPrefix: not resolvable from an extension; see README
-			settings.summaryMaxTokens,
+			callSummaryMaxTokens,
 		);
-		resolveFlight(result);
+		const accepted =
+			scaleDown && scaleDownBudget !== undefined && scaleDownRouteKind !== undefined
+				? acceptScaleDownResult(result, ctx, ref, scaleDownRouteKind, scaleDownBudget)
+				: result;
+		resolveFlight(accepted);
 		debugLog(`flight ${key}: resolved`);
 
 		if (event.signal.aborted) return undefined;
+		if (!accepted) return undefined;
 
-		return { compaction: result };
+		return { compaction: accepted };
 	} catch (error) {
 		resolveFlight(undefined);
 		const errorClass = classifyCompactionError(error);
@@ -291,6 +372,22 @@ export async function handleSessionBeforeCompact(
 					"warning",
 				);
 			}
+			return undefined;
+		}
+
+		if (errorClass === "billing") {
+			ctx.ui.notify(
+				`Compaction summariser ${ref} has insufficient credits (${describeError(error)}). Falling back to qi's built-in compaction; top up the account or pick another model.`,
+				"warning",
+			);
+			return undefined;
+		}
+
+		if (errorClass === "request") {
+			ctx.ui.notify(
+				`Compaction summariser ${ref} rejected the request as malformed (${describeError(error)}). This indicates an adapter or provider compatibility problem; falling back to qi's built-in compaction.`,
+				"warning",
+			);
 			return undefined;
 		}
 

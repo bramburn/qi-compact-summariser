@@ -1,0 +1,298 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const agentDir = mkdtempSync(join(tmpdir(), "qi-compact-summariser-scaledown-"));
+const cwd = mkdtempSync(join(tmpdir(), "qi-compact-summariser-scaledown-cwd-"));
+let hostCompactionModel: { provider: string; modelId: string } | undefined;
+
+vi.mock("@bramburn/qi-coding-agent", () => ({
+	compact: vi.fn(),
+	getAgentDir: () => agentDir,
+	CONFIG_DIR_NAME: ".qi",
+	SettingsManager: {
+		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+	},
+}));
+
+const { compact } = await import("@bramburn/qi-coding-agent");
+const { clearSelection, saveSelection } = await import("../src/config.ts");
+const { handleSessionBeforeCompact } = await import("../src/summarise.ts");
+const { createSummariserSession } = await import("../src/session.ts");
+
+import { fakeCompactEvent, fakeCompactionResult, fakeContext, fakeModel, fakeRegistry } from "./helpers.ts";
+
+const compactMock = vi.mocked(compact);
+
+const sessionModel = fakeModel("session-provider", "session-model", { maxTokens: 8_192 });
+const directScaleDown = fakeModel("scaledown", "summarize-1", {
+	baseUrl: "https://api.scaledown.ai/v1",
+	maxTokens: 8_192,
+});
+const gatewayScaleDown = fakeModel("openrouter", "scaledown/summarize", {
+	baseUrl: "https://openrouter.ai/api/v1",
+	maxTokens: 4_000,
+});
+const ordinaryModel = fakeModel("cheap-provider", "big-output", { maxTokens: 64_000 });
+
+const ENVELOPE = JSON.stringify({
+	summary: "The user asked to fix a failing test; the assistant found an off-by-one error.",
+	input_chars: 120,
+	output_chars: 90,
+	latency_ms: 200,
+	input_tokens: 30,
+	finish_reason: "stop",
+	notice: null,
+	ocr_text: null,
+});
+
+function preparation() {
+	return {
+		messagesToSummarize: [
+			{ role: "user", content: [{ type: "text", text: "Fix the failing test." }], timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/a.ts" } }],
+				api: "openai-completions",
+				provider: "test",
+				model: "test",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "export const a = 1;" }],
+				isError: false,
+				timestamp: 3,
+			},
+		],
+		turnPrefixMessages: [],
+		isSplitTurn: false,
+	};
+}
+
+function setup() {
+	const fake = fakeRegistry({ models: [sessionModel, directScaleDown, gatewayScaleDown, ordinaryModel] });
+	const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+	return { context };
+}
+
+function lastCall() {
+	const call = compactMock.mock.calls.at(-1);
+	if (!call) throw new Error("compact() was not called");
+	return call;
+}
+
+beforeEach(async () => {
+	compactMock.mockReset();
+	hostCompactionModel = undefined;
+	await clearSelection();
+	delete process.env.QI_COMPACT_MODEL;
+});
+
+describe("ScaleDown request shaping", () => {
+	it("sends one plain user message and clamps the direct route to 1000 tokens", async () => {
+		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+
+		expect(result?.compaction?.summary).toBe(
+			"The user asked to fix a failing test; the assistant found an off-by-one error.",
+		);
+		const [prep, model, , , , , thinking, , , , , , summaryMaxTokens] = lastCall();
+		const shaped = prep as unknown as { messagesToSummarize: { role: string; content: unknown }[] };
+		expect(shaped.messagesToSummarize).toHaveLength(1);
+		expect(shaped.messagesToSummarize[0]?.role).toBe("user");
+		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"type":"toolCall"');
+		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"role":"tool');
+		expect(JSON.stringify(shaped.messagesToSummarize)).toContain("assistant called read");
+		expect((model as { maxTokens: number }).maxTokens).toBe(1000);
+		expect((model as { samplingParams?: unknown }).samplingParams).toBeUndefined();
+		expect(thinking).toBe("off");
+		expect(summaryMaxTokens).toBe(1000);
+	});
+
+	it("keeps the registry-advertised gateway budget instead of clamping to 1000", async () => {
+		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
+		await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		const [, model, , , , , , , , , , , summaryMaxTokens] = lastCall();
+		expect((model as { maxTokens: number }).maxTokens).toBe(4_000);
+		expect(summaryMaxTokens).toBe(4_000);
+	});
+
+	it("passes a larger gateway budget through unchanged", async () => {
+		const largeGateway = fakeModel("openrouter", "scaledown/summarize", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			maxTokens: 16_384,
+		});
+		const fake = fakeRegistry({ models: [sessionModel, largeGateway] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		await saveSelection(largeGateway.provider, largeGateway.id);
+		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
+		await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		const [, model, , , , , , , , , , , summaryMaxTokens] = lastCall();
+		expect((model as { maxTokens: number }).maxTokens).toBe(16_384);
+		expect(summaryMaxTokens).toBe(16_384);
+	});
+
+	it("abstains before any call when flattening produces no text", async () => {
+		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		const { context } = setup();
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation(), messagesToSummarize: [] } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		expect(compactMock).not.toHaveBeenCalled();
+		expect(context.notifications).toHaveLength(0);
+	});
+});
+
+describe("ScaleDown response validation", () => {
+	it("returns the parsed summary plus the host file-operation suffix", async () => {
+		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		const { context } = setup();
+		const suffix = "\n\n<read-files>\nsrc/a.ts\n</read-files>";
+		compactMock.mockResolvedValueOnce(fakeCompactionResult(`${ENVELOPE}${suffix}`));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result?.compaction?.summary).toBe(
+			`The user asked to fix a failing test; the assistant found an off-by-one error.${suffix}`,
+		);
+	});
+
+	it("rejects inner finish_reason length with one warning, even when the outer reason is stop", async () => {
+		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(
+			fakeCompactionResult(JSON.stringify({ summary: "partial", finish_reason: "length" })),
+		);
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("1000");
+		expect(warnings[0]?.message).toContain("NOT persisted");
+	});
+
+	it("rejects inner length on the gateway route and names the advertised cap", async () => {
+		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(
+			fakeCompactionResult(JSON.stringify({ summary: "partial", finish_reason: "length" })),
+		);
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("advertised 4000");
+	});
+
+	it("fails closed on malformed content", async () => {
+		await saveSelection(gatewayScaleDown.provider, gatewayScaleDown.id);
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("not the documented envelope"));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
+	});
+});
+
+describe("ScaleDown error mapping", () => {
+	it("maps 402 to one credits warning", async () => {
+		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error('402: {"message":"Insufficient credits"}'));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("insufficient credits");
+	});
+
+	it("maps 422 to one malformed-request warning", async () => {
+		await saveSelection(directScaleDown.provider, directScaleDown.id);
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error("422: malformed request body"));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("malformed");
+	});
+});
+
+describe("non-adapter path", () => {
+	it("passes the original preparation, model, thinking, and budget through unchanged", async () => {
+		await saveSelection(ordinaryModel.provider, ordinaryModel.id);
+		const { context } = setup();
+		const event = fakeCompactEvent({ preparation: { ...preparation() } as never });
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("plain summary"));
+		const result = await handleSessionBeforeCompact(event, context.ctx, createSummariserSession());
+
+		expect(result?.compaction?.summary).toBe("plain summary");
+		const [prep, model, apiKey, headers, custom, signal, thinking, streamFn, , , , replayPrefix, summaryMax] =
+			lastCall();
+		expect(prep).toBe(event.preparation);
+		expect(model).toBe(ordinaryModel);
+		expect(apiKey).toBe("cheap-provider-key");
+		expect(headers).toEqual({ "x-provider": "cheap-provider" });
+		expect(custom).toBeUndefined();
+		expect(signal).toBe(event.signal);
+		expect(thinking).toBe("off");
+		expect(streamFn).toBeUndefined();
+		expect(replayPrefix).toBe(false);
+		expect(summaryMax).toBeUndefined();
+	});
+});
