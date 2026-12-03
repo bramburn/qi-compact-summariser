@@ -25,7 +25,7 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 
 const { compact } = await import("@bramburn/qi-coding-agent");
 const { clearSelection } = await import("../src/config.ts");
-const { handleSessionBeforeCompact } = await import("../src/summarise.ts");
+const { handleSessionBeforeCompact, shouldFallbackToSessionModel } = await import("../src/summarise.ts");
 const { createSummariserSession } = await import("../src/session.ts");
 
 import { fakeCompactEvent, fakeCompactionResult, fakeContext, fakeModel, fakeRegistry } from "./helpers.ts";
@@ -109,31 +109,30 @@ beforeEach(async () => {
 });
 
 describe("ScaleDown request shaping", () => {
-	it("sends one plain user message and clamps the direct route to 1000 tokens", async () => {
+	it("blocks the direct route before the call and recovers with the session model", async () => {
 		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
-		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("session summary"));
+		const session = createSummariserSession();
 
 		const result = await handleSessionBeforeCompact(
 			fakeCompactEvent({ preparation: { ...preparation() } as never }),
 			context.ctx,
-			createSummariserSession(),
+			session,
 		);
 
-		expect(result?.compaction?.summary).toBe(
-			"The user asked to fix a failing test; the assistant found an off-by-one error.",
-		);
-		const [prep, model, , , , , thinking, , , , , , summaryMaxTokens] = lastCall();
-		const shaped = prep as unknown as { messagesToSummarize: { role: string; content: unknown }[] };
-		expect(shaped.messagesToSummarize).toHaveLength(1);
-		expect(shaped.messagesToSummarize[0]?.role).toBe("user");
-		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"type":"toolCall"');
-		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"role":"tool');
-		expect(JSON.stringify(shaped.messagesToSummarize)).toContain("assistant called read");
-		expect((model as { maxTokens: number }).maxTokens).toBe(1000);
-		expect((model as { samplingParams?: unknown }).samplingParams).toBeUndefined();
-		expect(thinking).toBe("off");
-		expect(summaryMaxTokens).toBe(1000);
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		const [prep, model] = lastCall();
+		expect(model).toBe(sessionModel);
+		const untouched = prep as unknown as { messagesToSummarize: { role: string }[] };
+		expect(untouched.messagesToSummarize).toHaveLength(3);
+		expect(untouched.messagesToSummarize[1]?.role).toBe("assistant");
+		expect(result?.compaction?.summary).toBe("session summary");
+		expect(session.capabilityBlockedRefs.has(`${directScaleDown.provider}/${directScaleDown.id}`)).toBe(true);
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("streaming");
+		expect(warnings[0]?.message).toContain("Falling back to session model session-provider/session-model");
 	});
 
 	it("keeps the registry-advertised gateway budget instead of clamping to 1000", async () => {
@@ -274,22 +273,20 @@ describe("ScaleDown response validation", () => {
 		);
 	});
 
-	it("rejects inner finish_reason length with one warning, even when the outer reason is stop", async () => {
+	it("blocks the direct route even when a session model is unavailable", async () => {
 		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
-		const { context } = setup();
-		compactMock.mockResolvedValueOnce(
-			fakeCompactionResult(JSON.stringify({ summary: "partial", finish_reason: "length" })),
-		);
+		const fake = fakeRegistry({ models: [sessionModel, directScaleDown] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: undefined, cwd });
 		const result = await handleSessionBeforeCompact(
 			fakeCompactEvent({ preparation: { ...preparation() } as never }),
 			context.ctx,
 			createSummariserSession(),
 		);
 		expect(result).toBeUndefined();
+		expect(compactMock).not.toHaveBeenCalled();
 		const warnings = context.notifications.filter((n) => n.type === "warning");
 		expect(warnings).toHaveLength(1);
-		expect(warnings[0]?.message).toContain("1000");
-		expect(warnings[0]?.message).toContain("NOT persisted");
+		expect(warnings[0]?.message).toContain("streaming");
 	});
 
 	it("rejects inner length on the gateway route and names the advertised cap", async () => {
@@ -339,7 +336,7 @@ describe("ScaleDown response validation", () => {
 		expect(context.notifications).toHaveLength(0);
 	});
 
-	it("fails closed on malformed content from the direct API", async () => {
+	it("never sends a direct-route request, so no malformed envelope can be persisted", async () => {
 		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(fakeCompactionResult("not the documented envelope"));
@@ -348,14 +345,17 @@ describe("ScaleDown response validation", () => {
 			context.ctx,
 			createSummariserSession(),
 		);
-		expect(result).toBeUndefined();
-		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
+		// The adapter never sees a direct response; the fallback result is whatever
+		// the session model returned, still under the host's own guard.
+		expect(result?.compaction?.summary).toBe("not the documented envelope");
+		const [, model] = lastCall();
+		expect(model).toBe(sessionModel);
 	});
 });
 
 describe("ScaleDown error mapping", () => {
 	it("maps 402 to one credits warning", async () => {
-		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
 		compactMock.mockRejectedValueOnce(new Error('402: {"message":"Insufficient credits"}'));
 		const result = await handleSessionBeforeCompact(
@@ -369,36 +369,35 @@ describe("ScaleDown error mapping", () => {
 		expect(warnings[0]?.message).toContain("insufficient credits");
 	});
 
-	it("explains the direct-API streaming rejection once and blocks the ref", async () => {
+	it("blocks the direct route once and keeps recovering silently", async () => {
 		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();
-		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 400 status code (no body)"));
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("first fallback"));
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("second fallback"));
 		const session = createSummariserSession();
-		expect(
-			await handleSessionBeforeCompact(
-				fakeCompactEvent({ preparation: { ...preparation() } as never }),
-				context.ctx,
-				session,
-			),
-		).toBeUndefined();
-		expect(session.capabilityBlockedRefs.has(`${directScaleDown.provider}/${directScaleDown.id}`)).toBe(true);
-		const warnings = context.notifications.filter((n) => n.type === "warning");
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0]?.message).toContain("streaming");
-		expect(warnings[0]?.message).toContain("openrouter/scaledown/summarize");
 
-		// Blocked ref abstains silently from then on.
-		expect(
-			await handleSessionBeforeCompact(
-				fakeCompactEvent({ preparation: { ...preparation() } as never }),
-				context.ctx,
-				session,
-			),
-		).toBeUndefined();
+		const first = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			session,
+		);
+		expect(first?.compaction?.summary).toBe("first fallback");
 		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(session.capabilityBlockedRefs.has(`${directScaleDown.provider}/${directScaleDown.id}`)).toBe(true);
+		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
+
+		// Later compactions recover silently: no duplicate banner, still one call.
+		const second = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			session,
+		);
+		expect(second?.compaction?.summary).toBe("second fallback");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
 	});
 
-	it("includes span size, chunk window, and recovery guidance on a gateway timeout", async () => {
+	it("recovers from a gateway 504 with the session model and unmutated preparation", async () => {
 		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
 			baseUrl: "https://openrouter.ai/api/v1",
 			maxTokens: 4_000,
@@ -407,38 +406,63 @@ describe("ScaleDown error mapping", () => {
 		const fake = fakeRegistry({ models: [sessionModel, bigGateway] });
 		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
 		hostCompactionModel = { provider: bigGateway.provider, modelId: bigGateway.id };
+		const prep = { ...preparation(), tokensBefore: 180_000 } as never;
 		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
-		await handleSessionBeforeCompact(
-			fakeCompactEvent({ preparation: { ...preparation(), tokensBefore: 900_000 } as never }),
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("session-model summary"));
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: prep }),
 			context.ctx,
 			createSummariserSession(),
 		);
+
+		expect(result?.compaction?.summary).toBe("session-model summary");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+		const [fallbackPrep, fallbackModel] = lastCall();
+		expect(fallbackModel).toBe(sessionModel);
+		expect(fallbackPrep).toBe(prep);
 		const warnings = context.notifications.filter((n) => n.type === "warning");
 		expect(warnings).toHaveLength(1);
-		const message = warnings[0]?.message ?? "";
-		expect(message).toContain("3 messages / 900000 tokens");
-		expect(message).toContain("gateway chunks at 48000 tokens");
-		expect(message).toContain("no persisted summary yet");
+		expect(warnings[0]?.message).toContain("504");
+		expect(warnings[0]?.message).toContain("3 messages / 180000 tokens");
+		expect(warnings[0]?.message).toContain("session-provider/session-model");
 	});
 
-	it("omits the recovery sentence once a summary is already persisted", async () => {
+	it("does not fall back when the signal aborts during the adapter failure", async () => {
 		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
-		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
-		await handleSessionBeforeCompact(
-			fakeCompactEvent({
-				preparation: { ...preparation(), previousSummary: "earlier summary", tokensBefore: 5_000 } as never,
-			}),
+		const controller = new AbortController();
+		compactMock.mockImplementationOnce(async () => {
+			controller.abort();
+			throw new Error("Summarization failed: 504");
+		});
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never, signal: controller.signal }),
 			context.ctx,
 			createSummariserSession(),
 		);
-		const message = context.notifications.find((n) => n.type === "warning")?.message ?? "";
-		expect(message).toContain("3 messages / 5000 tokens");
-		expect(message).not.toContain("no persisted summary yet");
+		expect(result).toBeUndefined();
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(context.notifications).toHaveLength(0);
+	});
+
+	it("returns undefined without throwing when the fallback has no auth", async () => {
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
+		const fake = fakeRegistry({ models: [sessionModel, gatewayScaleDown], unauthenticated: [sessionModel.provider] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+		expect(result).toBeUndefined();
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
 	});
 
 	it("maps 422 to one malformed-request warning", async () => {
-		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
 		compactMock.mockRejectedValueOnce(new Error("422: malformed request body"));
 		const result = await handleSessionBeforeCompact(
@@ -477,5 +501,40 @@ describe("non-adapter path", () => {
 		expect(streamFn).toBeUndefined();
 		expect(replayPrefix).toBe(false);
 		expect(summaryMax).toBeUndefined();
+	});
+});
+
+describe("shouldFallbackToSessionModel", () => {
+	it("requires a ScaleDown or blocked host ref and a healthy distinct session model", () => {
+		const registry = fakeRegistry({
+			models: [sessionModel, gatewayScaleDown, ordinaryModel],
+		}).registry;
+		const base = {
+			ctxModel: sessionModel,
+			failedRef: "openrouter/scaledown/summarize",
+			registry,
+			capabilityBlockedRefs: new Set<string>(),
+		};
+		expect(shouldFallbackToSessionModel({ ...base, hostRef: "openrouter/scaledown/summarize" })).toBe(true);
+		expect(shouldFallbackToSessionModel({ ...base, hostRef: "cheap-provider/big-output" })).toBe(false);
+		expect(shouldFallbackToSessionModel({ ...base, hostRef: undefined })).toBe(false);
+		expect(shouldFallbackToSessionModel({ ...base, hostRef: "scaledown-direct/summarize" })).toBe(true);
+		expect(
+			shouldFallbackToSessionModel({
+				...base,
+				hostRef: "cheap-provider/big-output",
+				capabilityBlockedRefs: new Set(["cheap-provider/big-output"]),
+			}),
+		).toBe(true);
+		expect(
+			shouldFallbackToSessionModel({ ...base, ctxModel: undefined, hostRef: "openrouter/scaledown/summarize" }),
+		).toBe(false);
+		expect(
+			shouldFallbackToSessionModel({
+				...base,
+				ctxModel: gatewayScaleDown,
+				hostRef: "openrouter/scaledown/summarize",
+			}),
+		).toBe(false);
 	});
 });

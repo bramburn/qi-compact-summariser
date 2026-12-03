@@ -86,7 +86,7 @@ describe("capability abstention", () => {
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]?.message).toContain("rejected tool messages");
 		expect(warnings[0]?.message).toContain("ScaleDown");
-		expect(warnings[0]?.message).toContain("rest of this session");
+		expect(warnings[0]?.message).toContain("Falling back to qi's built-in compaction");
 		expect(warnings[0]?.message).toContain("/compact-model host");
 	});
 
