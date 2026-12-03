@@ -192,6 +192,77 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
 `<agentDir>` is qi's agent directory: `~/.qi/agent` by default, or
 `$QI_CODING_AGENT_DIR` when set.
 
+## Using ScaleDown as the summariser
+
+ScaleDown's `summarize` model is a cheap, purpose-built summariser. It is not a
+general chat model: it accepts only `system` + a final `user` message, returns a
+JSON envelope, and hard-caps its output. The extension ships a documented
+adapter (ADR-0009) so selecting it no longer produces
+`400: Tool calls and tool messages are not supported`.
+
+### Routes and output budgets
+
+| Route | baseUrl | Advertised output | Effective budget |
+| --- | --- | --- | --- |
+| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 |
+| OpenRouter | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) |
+
+The registry's `maxTokens` is an upper bound: the adapter never raises it, and
+only lowers it for the direct route's documented cap. A gateway's advertised
+limit is not a guarantee, so the **inner `finish_reason` in ScaleDown's JSON
+envelope** is always the authoritative truncation signal.
+
+**Recommendation:** prefer the OpenRouter route for compaction. Its 4x budget
+means richer summaries and fewer short truncations; you opt in by adding the
+model with `maxTokens: 4000` as shown in "A model you expect is not listed".
+
+### Setup
+
+The model must be registered with qi, because qi's OpenRouter catalog drops
+models that cannot drive tools (ADR-0001). Add it to
+`~/.qi/agent/models.json` (OpenRouter example above) or configure a direct
+ScaleDown provider pointing at `https://api.scaledown.ai/v1`. Auth uses the
+host's normal credential flow (`x-api-key` or `Authorization: Bearer` both work
+for ScaleDown), then select it:
+
+```
+/compact-model scaledown/summarize     # OpenRouter route, 4000 tokens
+/compact-model test                    # plain probe + envelope check
+```
+
+### What the adapter does
+
+- Flattens the transcript into one role-labelled user message. Tool calls and
+  results become text; system messages are dropped. No chunking is added.
+- Clamps the output budget route-aware and clears unsupported sampling
+  parameters (ScaleDown accepts only `max_tokens`).
+- Unwraps the JSON envelope and persists the parsed `summary` (plus the host's
+  `<read-files>`/`<modified-files>` block), never the raw JSON.
+- Refuses an inner `finish_reason: "length"` result even when the outer reason
+  is `"stop"`, so a truncated summary is never persisted (R-SUMMODEL-007/028).
+
+Because the request is flattened to one message, the host does not map-reduce
+it: a very long transcript is either summarised in one call or fails with a
+warning. That is deliberate - it guarantees exactly one envelope whose inner
+truncation can be validated.
+
+### Trade-off
+
+On the direct route the summary is capped at 1000 tokens, noticeably terser than
+a large-budget summariser. The cap is shown in the picker (`out 1k`) and the
+probe reports the effective budget. ScaleDown offers a higher limit on request
+(neal@scaledown.ai); the OpenRouter route already provides 4000.
+
+### Error remedies
+
+| Response | Meaning | What happens |
+| --- | --- | --- |
+| 400 "no input text" | Flattening produced nothing | Prevented before the call (silent abstain) |
+| 402 | Insufficient credits | One warning; built-in compaction takes over |
+| 422 | Malformed request body | One warning naming a compatibility problem |
+| 500 / 504 | Inference unavailable / timeout | One transient warning (R-SUMMODEL-021) |
+| Inner `finish_reason: "length"` | Summary hit the cap | One warning; the summary is **not** persisted |
+
 ## Persisted state
 
 The selection survives process restarts in

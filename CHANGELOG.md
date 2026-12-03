@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.0] - 2026-12-03
+
+### Added
+
+- ScaleDown `summarize` adapter (R-SUMMODEL-026..029, ADR-0009): the transcript is flattened to one plain-text user message, so tool-free summarisers no longer fail with `400 Tool calls and tool messages are not supported`.
+- Route-aware output budgets: the direct API is clamped to its documented 1000-token hard cap; OpenRouter/Kilo keep the registry-advertised budget (4000 for `scaledown/summarize`).
+- Envelope unwrapping: the persisted summary is the parsed `summary` field (plus host file-op tags), never the raw JSON, and an inner `finish_reason: "length"` is rejected even when the outer reason is `"stop"`.
+- Error taxonomy gains `billing` (402) and `request` (422 / "no input text"); 500 is now transient alongside 502/503/504.
+- `/compact-model test` probes ScaleDown with a plain user message, unwraps the envelope, and reports the route and effective budget.
+- The picker shows and ranks ScaleDown by its route-aware output budget.
+
 ## [0.7.0] - 2026-12-03
 
 ### Added
