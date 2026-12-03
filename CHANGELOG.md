@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0] - 2026-12-03
+
+### Added
+
+- Proactive threshold compaction: at 75% context usage (configurable with `QI_COMPACT_THRESHOLD`) the extension asks the host for a background compaction, and the next turn waits for the summary in flight (R-SUMMODEL-022/023, ADR-0008).
+- Capability abstention: a summariser that rejects tool messages with a permanent 4xx is blocked for the session after one actionable warning, so qi's built-in compaction recovers instead of overflow recovery dead-ending (R-SUMMODEL-024).
+- Recoverable flight lifecycle: `ownerSignal`/`kind` on flights, abort-aware waits, `"default"`-key serialisation, and a bounded grace before dropping a dead flight (R-SUMMODEL-025).
+- `src/errors.ts`: shared `abort | transient | capability | length | other` taxonomy (no retries).
+- `QI_COMPACT_DEBUG=1` structured lifecycle logging on stderr.
+- `/compact-model test` now sends a minimal tool-call + tool-result pair, so tool-incompatible models fail the probe instead of the next compaction.
+- State v3 with optional `proactiveThreshold`; lazy v2 -> v3 migration keeps a one-time `state.json.v2.bak`.
+
+### Fixed
+
+- `/compact` no longer coalesces into an aborted or hung flight and silently does nothing; the next invocation issues a fresh host call.
+- Same-key flights of different kinds no longer share the wrong summarisation result.
+- A `Summarization failed: The operation was aborted.` abort is now silent (R-SUMMODEL-009) instead of producing a fallback warning.
+- README now maps each line of the compaction failure cascade to its cause and remedy.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
