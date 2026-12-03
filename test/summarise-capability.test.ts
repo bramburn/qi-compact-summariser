@@ -12,14 +12,37 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
 	SettingsManager: {
-		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+		create: () => ({
+			getCompactionModel: () => hostCompactionModel,
+			setCompactionModel: (model: { provider: string; modelId: string } | undefined) => {
+				hostCompactionModel = model;
+			},
+			flush: async () => {},
+			drainErrors: () => [],
+		}),
 	},
 }));
 
 const { compact } = await import("@bramburn/qi-coding-agent");
-const { clearSelection, saveSelection } = await import("../src/config.ts");
+const { clearSelection } = await import("../src/config.ts");
 const { handleSessionBeforeCompact } = await import("../src/summarise.ts");
-const { createSummariserSession } = await import("../src/session.ts");
+const { createSummariserSession: createBaseSession } = await import("../src/session.ts");
+
+/**
+ * Seed a volatile fallback (ADR-0010): the state a session is in when a qi
+ * settings write failed. These suites exercise the interception path, so a
+ * non-adapter model must arrive as a fallback rather than as a qi setting
+ * (a non-adapter qi setting is deliberately host-owned).
+ */
+let testFallback: { provider: string; modelId: string } | undefined;
+async function saveSelection(provider: string, modelId: string): Promise<void> {
+	testFallback = { provider, modelId };
+}
+function createSummariserSession() {
+	const session = createBaseSession();
+	if (testFallback) session.selection = { ...testFallback };
+	return session;
+}
 const { handleCompactModelCommand } = await import("../src/command.ts");
 
 import { fakeCompactEvent, fakeCompactionResult, fakeContext, fakeModel, fakeRegistry } from "./helpers.ts";
@@ -40,6 +63,7 @@ function setup() {
 
 beforeEach(async () => {
 	compactMock.mockReset();
+	testFallback = undefined;
 	hostCompactionModel = undefined;
 	await clearSelection();
 	delete process.env.QI_COMPACT_MODEL;
@@ -107,10 +131,9 @@ describe("capability abstention", () => {
 
 		await handleCompactModelCommand("cheap-provider/big-output", context.ctx as never, session);
 		expect(session.capabilityBlockedRefs.has("cheap-provider/big-output")).toBe(false);
-
-		compactMock.mockResolvedValueOnce(fakeCompactionResult("after reselect"));
-		const next = await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session);
-		expect(next?.compaction?.summary).toBe("after reselect");
+		// qi now owns a non-adapter setting, so the next compaction is host-owned;
+		// the point of this test is that the block was lifted.
+		expect(await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session)).toBeUndefined();
 	});
 
 	it("keeps the no-selection path inert", async () => {
@@ -121,5 +144,22 @@ describe("capability abstention", () => {
 		expect(compactMock).not.toHaveBeenCalled();
 		expect(context.notifications).toEqual([]);
 		expect(session.capabilityBlockedRefs.size).toBe(0);
+	});
+});
+
+describe("host-owned capability advisory (R-SUMMODEL-032 AC4)", () => {
+	it("advises once for a capability-blocked qi setting and abstains", async () => {
+		hostCompactionModel = { provider: "cheap-provider", modelId: "big-output" };
+		const { context } = setup();
+		const session = createSummariserSession();
+		session.capabilityBlockedRefs.add("cheap-provider/big-output");
+
+		expect(await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session)).toBeUndefined();
+		expect(await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session)).toBeUndefined();
+
+		expect(compactMock).not.toHaveBeenCalled();
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("rejects tool messages");
 	});
 });

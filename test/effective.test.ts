@@ -1,125 +1,156 @@
 import { describe, expect, it } from "vitest";
-import { planSummariser, resolveExtensionSelection, sameModel } from "../src/effective.ts";
+import { planSummariser, resolveEnvSelection, sameModel } from "../src/effective.ts";
 import { createSummariserSession } from "../src/session.ts";
 import { fakeModel, fakeRegistry } from "./helpers.ts";
 
 const sessionModel = fakeModel("session-provider", "session-model");
 const summariserModel = fakeModel("cheap-provider", "big-output");
 const hostModel = fakeModel("openai", "gpt-5");
+const scaleDown = fakeModel("openrouter", "scaledown/summarize", { maxTokens: 4_000 });
 
-function setup() {
-	const fake = fakeRegistry({ models: [sessionModel, summariserModel, hostModel] });
-	return { registry: fake.registry, session: createSummariserSession() };
+const registry = fakeRegistry({ models: [sessionModel, summariserModel, hostModel, scaleDown] }).registry;
+
+function session(fallback?: { provider: string; modelId: string }) {
+	const value = createSummariserSession();
+	if (fallback) value.selection = fallback;
+	return value;
 }
 
-function state(provider: string | null, modelId: string | null) {
-	return { version: 1, provider, modelId, selectedAt: null };
-}
-
-describe("planSummariser", () => {
-	it("abstains when the extension selection equals qi's setting", () => {
-		const { registry, session } = setup();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
-
-		const plan = planSummariser({
-			registry,
-			session,
-			state: state(null, null),
-			hostRef: "cheap-provider/big-output",
-		});
-
-		expect(plan).toEqual({
+describe("planSummariser precedence (R-SUMMODEL-033)", () => {
+	it("abstains when nothing is set", () => {
+		expect(planSummariser({ registry, session: session() })).toEqual({
 			kind: "abstain",
-			reason: "matches-host",
-			hostRef: "cheap-provider/big-output",
-			source: "session",
+			reason: "host-owned",
+			hostRef: undefined,
 		});
 	});
 
-	it("uses the extension model and flags the override when qi's setting differs", () => {
-		const { registry, session } = setup();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
-
-		const plan = planSummariser({
-			registry,
-			session,
-			state: state(null, null),
+	it("abstains for a non-adapter qi setting", () => {
+		expect(planSummariser({ registry, session: session(), hostRef: "openai/gpt-5" })).toEqual({
+			kind: "abstain",
+			reason: "host-owned",
 			hostRef: "openai/gpt-5",
 		});
+	});
 
+	it("abstains for an unresolvable qi setting", () => {
+		expect(planSummariser({ registry, session: session(), hostRef: "gone/provider" })).toEqual({
+			kind: "abstain",
+			reason: "host-owned",
+			hostRef: "gone/provider",
+		});
+	});
+
+	it("intercepts a ScaleDown qi setting via the adapter exception", () => {
+		const plan = planSummariser({ registry, session: session(), hostRef: "openrouter/scaledown/summarize" });
+		expect(plan).toMatchObject({
+			kind: "use",
+			model: scaleDown,
+			provider: "openrouter",
+			modelId: "scaledown/summarize",
+			source: "host-setting-adapter",
+			hostRef: "openrouter/scaledown/summarize",
+			overridesHost: false,
+		});
+	});
+
+	it("resolves a bare ScaleDown host ref by model id", () => {
+		const direct = fakeModel("scaledown", "summarize");
+		const local = fakeRegistry({ models: [direct] }).registry;
+		const plan = planSummariser({ registry: local, session: session(), hostRef: "summarize" });
+		expect(plan).toMatchObject({ kind: "use", source: "host-setting-adapter", model: direct });
+	});
+
+	it("uses the env override and flags that it overrides a different qi setting", () => {
+		const plan = planSummariser({
+			registry,
+			session: session(),
+			env: "cheap-provider/big-output",
+			hostRef: "openai/gpt-5",
+		});
 		expect(plan).toMatchObject({
 			kind: "use",
 			model: summariserModel,
-			provider: "cheap-provider",
-			modelId: "big-output",
-			source: "session",
+			source: "env",
 			hostRef: "openai/gpt-5",
 			overridesHost: true,
 		});
 	});
 
-	it("uses the extension model without an override when qi has no setting", () => {
-		const { registry, session } = setup();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
-
-		const plan = planSummariser({ registry, session, state: state(null, null) });
-
-		expect(plan).toMatchObject({ kind: "use", overridesHost: false, hostRef: undefined });
-	});
-
-	it("abstains when neither argument selects a model", () => {
-		const { registry, session } = setup();
-		const plan = planSummariser({ registry, session, state: state(null, null) });
-		expect(plan).toEqual({ kind: "abstain", reason: "no-selection", hostRef: undefined });
-	});
-
-	it("matches a bare host ref on model id only", () => {
-		const { registry, session } = setup();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
-
-		const plan = planSummariser({ registry, session, state: state(null, null), hostRef: "big-output" });
-
-		expect(plan).toMatchObject({ kind: "abstain", reason: "matches-host" });
-	});
-
-	it("abstains and reports qi's setting when the persisted ref cannot be resolved", () => {
-		const { registry, session } = setup();
+	it("does not flag an override when env matches qi's setting", () => {
 		const plan = planSummariser({
 			registry,
-			session,
-			state: state("gone-provider", "gone-model"),
-			hostRef: "openai/gpt-5",
+			session: session(),
+			env: "cheap-provider/big-output",
+			hostRef: "cheap-provider/big-output",
 		});
+		expect(plan).toMatchObject({ kind: "use", source: "env", overridesHost: false });
+	});
 
-		expect(plan).toEqual({
-			kind: "abstain",
-			reason: "no-selection",
-			hostRef: "openai/gpt-5",
+	it("falls through an unresolvable env override to the adapter exception", () => {
+		const plan = planSummariser({
+			registry,
+			session: session(),
+			env: "gone/missing",
+			hostRef: "openrouter/scaledown/summarize",
 		});
+		expect(plan).toMatchObject({ kind: "use", source: "host-setting-adapter" });
+	});
+
+	it("falls through an unresolvable env override to host-owned abstention", () => {
+		const plan = planSummariser({ registry, session: session(), env: "gone/missing", hostRef: "openai/gpt-5" });
+		expect(plan).toEqual({ kind: "abstain", reason: "host-owned", hostRef: "openai/gpt-5" });
+	});
+
+	it("gives a volatile fallback precedence over env and qi", () => {
+		const plan = planSummariser({
+			registry,
+			session: session({ provider: "cheap-provider", modelId: "big-output" }),
+			env: "openai/gpt-5",
+			hostRef: "openrouter/scaledown/summarize",
+		});
+		expect(plan).toMatchObject({
+			kind: "use",
+			model: summariserModel,
+			source: "fallback",
+			overridesHost: true,
+		});
+	});
+
+	it("ignores an unresolvable volatile fallback", () => {
+		const plan = planSummariser({
+			registry,
+			session: session({ provider: "gone", modelId: "missing" }),
+			hostRef: "openrouter/scaledown/summarize",
+		});
+		expect(plan).toMatchObject({ kind: "use", source: "host-setting-adapter" });
 	});
 });
 
-describe("resolveExtensionSelection", () => {
-	it("keeps the documented session > env > state precedence", () => {
-		const { registry } = setup();
-		const session = createSummariserSession();
-		session.selection = { provider: summariserModel.provider, modelId: summariserModel.id };
+describe("resolveEnvSelection", () => {
+	it("resolves provider-qualified and bare refs", () => {
+		expect(resolveEnvSelection(registry, "cheap-provider/big-output")?.model.id).toBe("big-output");
+		expect(resolveEnvSelection(registry, "big-output")?.model.id).toBe("big-output");
+	});
 
-		const resolved = resolveExtensionSelection({
-			registry,
-			session,
-			env: "openai/gpt-5",
-			state: state("session-provider", "session-model"),
-		});
-
-		expect(resolved?.selection).toMatchObject({ source: "session", provider: "cheap-provider" });
+	it("returns undefined for empty or unresolvable values", () => {
+		expect(resolveEnvSelection(registry, "   ")).toBeUndefined();
+		expect(resolveEnvSelection(registry, "gone/missing")).toBeUndefined();
 	});
 });
 
 describe("sameModel", () => {
-	it("is case-insensitive and provider-aware", () => {
-		expect(sameModel("OpenAI/GPT-5", { provider: "openai", modelId: "gpt-5" })).toBe(true);
-		expect(sameModel("openai/gpt-5", { provider: "other", modelId: "gpt-5" })).toBe(false);
-		expect(sameModel("gpt-5", { provider: "other", modelId: "GPT-5" })).toBe(true);
+	it("matches a bare host ref on model id only", () => {
+		expect(sameModel("big-output", { provider: "cheap-provider", modelId: "big-output" })).toBe(true);
+	});
+
+	it("requires the provider for a qualified ref", () => {
+		expect(sameModel("other-provider/big-output", { provider: "cheap-provider", modelId: "big-output" })).toBe(false);
+		expect(sameModel("other-provider/big-output", { modelId: "big-output" })).toBe(true);
+		expect(sameModel("cheap-provider/big-output", { provider: "cheap-provider", modelId: "big-output" })).toBe(true);
+	});
+
+	it("is case-insensitive", () => {
+		expect(sameModel("CHEAP-PROVIDER/BIG-OUTPUT", { provider: "cheap-provider", modelId: "big-output" })).toBe(true);
 	});
 });

@@ -19,7 +19,6 @@ import {
 	type ModelRegistry,
 	type SessionBeforeCompactEvent,
 } from "@bramburn/qi-coding-agent";
-import { loadSelection, stateFields } from "./config.ts";
 import { debugLog } from "./debug.ts";
 import { planSummariser, type SummariserPlan, sameModel } from "./effective.ts";
 import { capabilityProviderName, classifyCompactionError } from "./errors.ts";
@@ -99,27 +98,6 @@ function acceptScaleDownResult(
 	return { ...result, summary: unwrapped.summary };
 }
 
-function reportStateProblemOnce(session: SummariserSession, ctx: ExtensionContext, problem: string | undefined): void {
-	if (!problem || session.reportedProblem === problem) return;
-	session.reportedProblem = problem;
-	ctx.ui.notify(problem, "warning");
-}
-
-function warnUnavailableStateOnce(
-	session: SummariserSession,
-	ctx: ExtensionContext,
-	state: { provider: string | null; modelId: string | null },
-): void {
-	if (!state.provider || !state.modelId) return;
-	const ref = `${state.provider}/${state.modelId}`;
-	if (session.warnedRefs.has(ref)) return;
-	session.warnedRefs.add(ref);
-	ctx.ui.notify(
-		`Compaction summariser ${ref} is no longer available. Compaction is using the session model. Re-pick with /compact-model.`,
-		"warning",
-	);
-}
-
 function warnOverrideOnce(
 	session: SummariserSession,
 	ctx: ExtensionContext,
@@ -127,8 +105,14 @@ function warnOverrideOnce(
 ): void {
 	if (session.warnedOverride) return;
 	session.warnedOverride = true;
+	const origin =
+		plan.source === "fallback"
+			? "this session only (the qi settings write failed)"
+			: plan.source === "env"
+				? "from QI_COMPACT_MODEL"
+				: "from the extension's adapter path";
 	ctx.ui.notify(
-		`Summarising with ${plan.provider}/${plan.modelId} (${plan.source}); qi's compaction model "${plan.hostRef}" is overridden. Run /compact-model host to defer to qi.`,
+		`Summarising with ${plan.provider}/${plan.modelId} (${origin}); qi's compaction model "${plan.hostRef}" is overridden. Run /compact-model host to clear it.`,
 		"info",
 	);
 }
@@ -143,22 +127,22 @@ export async function handleSessionBeforeCompact(
 
 	let plan: SummariserPlan;
 	try {
-		const loaded = await loadSelection();
-		reportStateProblemOnce(session, ctx, loaded.problem);
-		const hostRef = readHostCompactionModel(ctx);
-		const state = stateFields(loaded.state);
 		plan = planSummariser({
 			registry: ctx.modelRegistry,
 			session,
-			state,
-			hostRef,
+			hostRef: readHostCompactionModel(ctx),
 		});
 
 		if (plan.kind === "abstain") {
-			// "matches-host" and "no-selection with a host setting" both mean qi's
-			// setting is the effective argument; stay silent and let the host act.
-			if (plan.reason === "no-selection" && !plan.hostRef) {
-				warnUnavailableStateOnce(session, ctx, state);
+			// Everything non-adapter is host-owned; stay silent and let qi act. The
+			// one exception is a host ref already known to reject tool messages:
+			// qi's overflow recovery will keep failing, so advise once (R-SUMMODEL-024).
+			if (plan.hostRef && !session.warnedHostCapability && session.capabilityBlockedRefs.has(plan.hostRef)) {
+				session.warnedHostCapability = true;
+				ctx.ui.notify(
+					`qi's compaction model is ${plan.hostRef}, which rejects tool messages. Context-overflow recovery will keep failing until you change it: /compact-model <ref>, or qi's Settings -> Compaction model.`,
+					"warning",
+				);
 			}
 			return undefined;
 		}
@@ -361,8 +345,8 @@ export async function handleSessionBeforeCompact(
 			}
 
 			// qi's own compactionModel feeds context-overflow recovery in the host.
-			// The extension cannot write that setting (ADR-0005), so it can only
-			// advise when the configured ref is the one that just failed.
+			// ADR-0010 lets /compact-model write this key, but the extension must
+			// not silently rewrite a host-owned overflow-recovery choice; advise.
 			if (
 				hostRef &&
 				!session.warnedHostCapability &&
@@ -370,7 +354,7 @@ export async function handleSessionBeforeCompact(
 			) {
 				session.warnedHostCapability = true;
 				ctx.ui.notify(
-					`qi's built-in compactionModel is ${hostRef}, which rejects tool messages. Context-overflow recovery will keep failing until you change it in qi's settings (Settings -> Compaction model).`,
+					`qi's compaction model is ${hostRef}, which rejects tool messages. Context-overflow recovery will keep failing until you change it: /compact-model <ref>, or qi's Settings -> Compaction model.`,
 					"warning",
 				);
 			}

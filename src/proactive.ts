@@ -15,7 +15,6 @@
  */
 
 import type { ExtensionContext } from "@bramburn/qi-coding-agent";
-import { loadSelection } from "./config.ts";
 import { debugLog } from "./debug.ts";
 import { planSummariser } from "./effective.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
@@ -80,13 +79,11 @@ export function settleProactive(session: SummariserSession): void {
 }
 
 export interface ProactiveDeps {
-	loadSelection: () => Promise<{ state: { selection: { provider: string; modelId: string } | null } }>;
 	readHostCompactionModel: (ctx: Pick<ExtensionContext, "cwd">) => string | undefined;
 	env: NodeJS.ProcessEnv;
 }
 
 const defaultDeps: ProactiveDeps = {
-	loadSelection,
 	readHostCompactionModel,
 	env: process.env,
 };
@@ -113,17 +110,9 @@ export async function handleTurnEnd(
 		// One notice per growth band, so a long-lived session does not spam.
 		if (session.proactiveNotifiedAt !== undefined && ratio < session.proactiveNotifiedAt + NOTIFY_BAND) return;
 
-		const loaded = await deps.loadSelection();
-		// Re-check after the await: a compaction may have started while the state
-		// file was being read.
-		if (session.flight || session.proactiveWait) return;
 		const plan = planSummariser({
 			registry: ctx.modelRegistry,
 			session,
-			state: {
-				provider: loaded.state.selection?.provider ?? null,
-				modelId: loaded.state.selection?.modelId ?? null,
-			},
 			hostRef: deps.readHostCompactionModel(ctx),
 		});
 		if (plan.kind !== "use") return;

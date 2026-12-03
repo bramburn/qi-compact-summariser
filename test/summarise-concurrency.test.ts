@@ -12,14 +12,37 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
 	SettingsManager: {
-		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+		create: () => ({
+			getCompactionModel: () => hostCompactionModel,
+			setCompactionModel: (model: { provider: string; modelId: string } | undefined) => {
+				hostCompactionModel = model;
+			},
+			flush: async () => {},
+			drainErrors: () => [],
+		}),
 	},
 }));
 
 const { compact } = await import("@bramburn/qi-coding-agent");
-const { clearSelection, saveSelection } = await import("../src/config.ts");
+const { clearSelection } = await import("../src/config.ts");
 const { handleSessionBeforeCompact } = await import("../src/summarise.ts");
-const { createSummariserSession } = await import("../src/session.ts");
+const { createSummariserSession: createBaseSession } = await import("../src/session.ts");
+
+/**
+ * Seed a volatile fallback (ADR-0010): the state a session is in when a qi
+ * settings write failed. These suites exercise the interception path, so a
+ * non-adapter model must arrive as a fallback rather than as a qi setting
+ * (a non-adapter qi setting is deliberately host-owned).
+ */
+let testFallback: { provider: string; modelId: string } | undefined;
+async function saveSelection(provider: string, modelId: string): Promise<void> {
+	testFallback = { provider, modelId };
+}
+function createSummariserSession() {
+	const session = createBaseSession();
+	if (testFallback) session.selection = { ...testFallback };
+	return session;
+}
 
 import type { CompactionResult, SessionBeforeCompactEvent } from "@bramburn/qi-coding-agent";
 import { fakeCompactEvent, fakeCompactionResult, fakeContext, fakeModel, fakeRegistry } from "./helpers.ts";
@@ -75,6 +98,7 @@ function differentPreparations(): [SessionBeforeCompactEvent, SessionBeforeCompa
 
 beforeEach(async () => {
 	compactMock.mockReset();
+	testFallback = undefined;
 	hostCompactionModel = undefined;
 	await clearSelection();
 	delete process.env.QI_COMPACT_MODEL;
@@ -339,8 +363,7 @@ describe("single-flight compaction", () => {
 		expect(compactMock).toHaveBeenCalledTimes(2);
 	});
 
-	it("abstains before the guard when the selection equals qi's compaction model", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+	it("abstains before the guard for a non-adapter qi setting", async () => {
 		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
 		const { context } = setup();
 		const session = createSummariserSession();

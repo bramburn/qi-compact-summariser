@@ -12,14 +12,37 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 	getAgentDir: () => agentDir,
 	CONFIG_DIR_NAME: ".qi",
 	SettingsManager: {
-		create: () => ({ getCompactionModel: () => hostCompactionModel }),
+		create: () => ({
+			getCompactionModel: () => hostCompactionModel,
+			setCompactionModel: (model: { provider: string; modelId: string } | undefined) => {
+				hostCompactionModel = model;
+			},
+			flush: async () => {},
+			drainErrors: () => [],
+		}),
 	},
 }));
 
 const { compact } = await import("@bramburn/qi-coding-agent");
-const { clearSelection, saveSelection } = await import("../src/config.ts");
+const { clearSelection } = await import("../src/config.ts");
 const { handleSessionBeforeCompact } = await import("../src/summarise.ts");
-const { createSummariserSession } = await import("../src/session.ts");
+const { createSummariserSession: createBaseSession } = await import("../src/session.ts");
+
+/**
+ * Seed a volatile fallback (ADR-0010): the state a session is in when a qi
+ * settings write failed. These suites exercise the interception path, so a
+ * non-adapter model must arrive as a fallback rather than as a qi setting
+ * (a non-adapter qi setting is deliberately host-owned).
+ */
+let testFallback: { provider: string; modelId: string } | undefined;
+async function saveSelection(provider: string, modelId: string): Promise<void> {
+	testFallback = { provider, modelId };
+}
+function createSummariserSession() {
+	const session = createBaseSession();
+	if (testFallback) session.selection = { ...testFallback };
+	return session;
+}
 
 import type { Api, Model } from "@bramburn/qi-ai";
 import type { CompactionResult } from "@bramburn/qi-coding-agent";
@@ -46,6 +69,7 @@ function writeProjectSettings(compaction: Record<string, unknown>): void {
 
 beforeEach(async () => {
 	compactMock.mockReset();
+	testFallback = undefined;
 	hostCompactionModel = undefined;
 	await clearSelection();
 	delete process.env.QI_COMPACT_MODEL;
@@ -120,8 +144,8 @@ describe("handleSessionBeforeCompact", () => {
 		expect(compactMock.mock.calls[0]![1]).toBe(other);
 	});
 
-	it("prefers QI_COMPACT_MODEL over persisted state", async () => {
-		await saveSelection("cheap-provider", "big-output");
+	it("prefers QI_COMPACT_MODEL over qi's setting", async () => {
+		hostCompactionModel = { provider: "cheap-provider", modelId: "big-output" };
 		process.env.QI_COMPACT_MODEL = "other-provider/other-model";
 		const other = fakeModel("other-provider", "other-model", { maxTokens: 40_000 });
 		const { context } = setup({ models: [sessionModel, summariserModel, other] });
@@ -145,16 +169,15 @@ describe("handleSessionBeforeCompact", () => {
 		expect(context.notifications[0]?.message).toContain("No API key found");
 	});
 
-	it("warns once and falls through when the persisted model is unavailable", async () => {
-		await saveSelection("gone-provider", "gone-model");
+	it("stays silent when an unresolvable qi setting leaves compaction host-owned", async () => {
+		hostCompactionModel = { provider: "gone-provider", modelId: "gone-model" };
 		const { context } = setup();
 		const session = createSummariserSession();
 
 		expect(await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session)).toBeUndefined();
 		expect(await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session)).toBeUndefined();
 
-		expect(context.notifications).toHaveLength(1);
-		expect(context.notifications[0]?.message).toContain("gone-provider/gone-model is no longer available");
+		expect(context.notifications).toEqual([]);
 		expect(compactMock).not.toHaveBeenCalled();
 	});
 
@@ -221,8 +244,7 @@ describe("handleSessionBeforeCompact", () => {
 		expect(context.notifications).toEqual([]);
 	});
 
-	it("abstains when the configured model equals qi's compaction model", async () => {
-		await saveSelection(summariserModel.provider, summariserModel.id);
+	it("abstains for a non-adapter qi setting (host owns compaction)", async () => {
 		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
 		const { context } = setup();
 
