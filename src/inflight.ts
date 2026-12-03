@@ -1,5 +1,5 @@
 /**
- * Single-flight primitives for compaction (R-SUMMODEL-019, ADR-0006).
+ * Single-flight primitives for compaction (R-SUMMODEL-019/025, ADR-0006).
  *
  * Pure concurrency control: no retries, no chunking, no budget logic
  * (R-SUMMODEL-006). A flight is a live promise, so all state is in memory and
@@ -7,6 +7,8 @@
  */
 
 import type { CompactionResult } from "@bramburn/qi-coding-agent";
+import { debugLog } from "./debug.ts";
+import { classifyCompactionError } from "./errors.ts";
 
 export interface CompactionFlight {
 	/** Identity of the preparation being summarised; equal keys coalesce. */
@@ -16,6 +18,14 @@ export interface CompactionFlight {
 	promise: Promise<CompactionResult | undefined>;
 	/** One info notice per duplicate burst (R-SUMMODEL-020). */
 	notifiedDuplicate: boolean;
+	/**
+	 * The owner's abort signal (R-SUMMODEL-025). A waiter must never block
+	 * forever on a flight whose owner was aborted: the owner's `compact()` may
+	 * reject, hang, or ignore the signal entirely.
+	 */
+	ownerSignal?: AbortSignal;
+	/** Distinguishes turn-prefix vs full-summary preparations when the host does. */
+	kind?: string;
 }
 
 interface MessageIdentity {
@@ -29,6 +39,9 @@ interface PreparationIdentity {
 	turnPrefixMessages?: unknown;
 	previousSummary?: unknown;
 	isSplitTurn?: unknown;
+	/** Forward-compatible kind discriminators some hosts may expose. */
+	mode?: unknown;
+	isPrefix?: unknown;
 }
 
 function identityOf(message: unknown): string {
@@ -46,8 +59,8 @@ function identityOf(message: unknown): string {
  * compaction that raced a manual one usually differs in the cut point or the
  * message set, in which case the guard serialises instead of coalescing.
  *
- * Unknown shapes fall back to a constant key: coalescing all concurrent flights
- * in one session is still correct because the host serialises per session.
+ * Unknown shapes fall back to a constant key; `"default"` flights always
+ * serialise rather than coalesce (see the guard in `summarise.ts`).
  */
 export function flightKey(preparation: unknown): string {
 	if (typeof preparation !== "object" || preparation === null) return "default";
@@ -69,11 +82,91 @@ export function flightKey(preparation: unknown): string {
 	].join("|");
 }
 
-const TRANSIENT =
-	/\b50[234]\b|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
+/**
+ * Classify the kind of work a preparation describes.
+ *
+ * The host's current `CompactionPreparation` has no explicit mode field: a
+ * split turn carries `turnPrefixMessages` and `isSplitTurn`. Future hosts may
+ * expose `mode` / `isPrefix`, which are honoured first. Unknown shapes map to
+ * `"full"` so same-key, same-kind flights still coalesce; a genuinely
+ * different kind serialises even when the entry list is identical.
+ */
+export function flightKind(preparation: unknown): string {
+	if (typeof preparation !== "object" || preparation === null) return "unknown";
+	const p = preparation as PreparationIdentity;
+	if (typeof p.mode === "string" && p.mode.length > 0) return p.mode;
+	if (typeof p.isPrefix === "boolean") return p.isPrefix ? "turn-prefix" : "full";
+	if (p.isSplitTurn === true && Array.isArray(p.turnPrefixMessages) && p.turnPrefixMessages.length > 0) {
+		return "turn-prefix";
+	}
+	return "full";
+}
 
-/** True for gateway/provider transient failures worth naming in the warning. */
+/**
+ * Await a flight without ever blocking forever on a dead owner
+ * (R-SUMMODEL-025).
+ *
+ * Resolves early with `undefined` when the OWNER aborts (its `compact()` will
+ * reject or has already rejected) or when the WAITER aborts. The flight's own
+ * `finally` still clears `session.flight`, so a later invocation starts fresh.
+ * Aborts are silent (R-SUMMODEL-009).
+ */
+export async function awaitFlight(
+	flight: CompactionFlight,
+	waiterSignal?: AbortSignal,
+): Promise<CompactionResult | undefined> {
+	const ownerSignal = flight.ownerSignal;
+	return new Promise<CompactionResult | undefined>((resolve) => {
+		let settled = false;
+		const finish = (result: CompactionResult | undefined) => {
+			if (settled) return;
+			settled = true;
+			ownerSignal?.removeEventListener("abort", onAbort);
+			waiterSignal?.removeEventListener("abort", onAbort);
+			resolve(result);
+		};
+		const onAbort = () => finish(undefined);
+
+		flight.promise.then(finish, () => finish(undefined));
+		ownerSignal?.addEventListener("abort", onAbort, { once: true });
+		waiterSignal?.addEventListener("abort", onAbort, { once: true });
+		if (ownerSignal?.aborted || waiterSignal?.aborted) {
+			debugLog(`flight ${flight.key}: waiter released by abort (owner=${ownerSignal?.aborted === true})`);
+			finish(undefined);
+		}
+	});
+}
+
+/**
+ * Give a possibly-dead flight a bounded grace to settle before dropping it
+ * (R-SUMMODEL-025). `awaitFlight` returns immediately on abort, so this race
+ * only matters when the host ignored the abort and is still working.
+ */
+export async function dropDeadFlight(session: { flight?: CompactionFlight }, graceMs = 250): Promise<void> {
+	const active = session.flight;
+	if (!active?.ownerSignal?.aborted) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([
+		active.promise.then(
+			() => undefined,
+			() => undefined,
+		),
+		new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, graceMs);
+		}),
+	]);
+	if (timer !== undefined) clearTimeout(timer);
+	if (session.flight === active) {
+		debugLog(`flight ${active.key}: dropped after owner abort without settling`);
+		session.flight = undefined;
+	}
+}
+
+/**
+ * True for gateway/provider transient failures worth naming in the warning.
+ * Thin wrapper over the shared taxonomy so existing callers and tests keep
+ * working (R-SUMMODEL-021).
+ */
 export function isTransientProviderError(error: unknown): boolean {
-	const text = error instanceof Error ? error.message : String(error);
-	return TRANSIENT.test(text);
+	return classifyCompactionError(error) === "transient";
 }

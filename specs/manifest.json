@@ -72,8 +72,16 @@
 				"ADR-0004",
 				"ADR-0005",
 				"ADR-0006",
-				"ADR-0007"
+				"ADR-0007",
+				"ADR-0008"
 			]
+		},
+		{
+			"id": "ADR-0008",
+			"type": "adr",
+			"path": "specs/adr/0008-proactive-threshold-pause.md",
+			"title": "Proactive threshold compaction, turn gate, and recoverable flights",
+			"status": "accepted"
 		}
 	]
 }

@@ -326,6 +326,10 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 	}
 
 	session.selection = { provider: candidate.provider, modelId: candidate.modelId };
+	// Explicitly re-choosing a model clears its capability abstention so the
+	// user can retry it after a provider-side fix (R-SUMMODEL-024).
+	session.capabilityBlockedRefs.delete(candidate.ref);
+	session.warnedCapability = false;
 	try {
 		await saveSelection(candidate.provider, candidate.modelId);
 	} catch (error) {
@@ -421,8 +425,12 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 
 	const { model, ref, label } = target;
 	const started = Date.now();
+	const now = Date.now();
 	let response: AssistantMessage;
 	try {
+		// The probe includes a tool call + tool result pair, exactly like a real
+		// coding transcript. A summariser that rejects tool messages (e.g. a
+		// tool-incompatible proxy) now fails here instead of at compaction time.
 		response = await ctx.modelRegistry.complete(
 			model,
 			{
@@ -433,10 +441,35 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 						content: [
 							{
 								type: "text",
-								text: "Summarise this in one sentence: the user asked to fix a failing test, the assistant found an off-by-one error.",
+								text: "Summarise this in one sentence: the user asked to fix a failing test, the assistant read the file and found an off-by-one error.",
 							},
 						],
-						timestamp: Date.now(),
+						timestamp: now,
+					},
+					{
+						role: "assistant",
+						content: [{ type: "toolCall", id: "probe-call", name: "read", arguments: { path: "probe.txt" } }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: now + 1,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "probe-call",
+						toolName: "read",
+						content: [{ type: "text", text: "probe file contents" }],
+						isError: false,
+						timestamp: now + 2,
 					},
 				],
 			},

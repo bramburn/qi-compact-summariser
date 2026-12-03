@@ -60,7 +60,7 @@ describe("session_start hydration", () => {
 		expect(session.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 		const infos = ctx.notifications.filter((n) => n.type === "info");
 		expect(infos).toHaveLength(1);
-		expect(infos[0]?.message).toContain("version 2");
+		expect(infos[0]?.message).toContain("version 3");
 	});
 
 	it("reports a corrupt state file once across restarts of the handler", async () => {

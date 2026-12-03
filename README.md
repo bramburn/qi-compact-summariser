@@ -196,28 +196,29 @@ decides whether a summary truncates. Verify with `qi --list-models <query>`.
 
 The selection survives process restarts in
 `<agentDir>/extensions/qi-compact-summariser/state.json`. The file is a
-versioned v2 document (`{ version: 2, selection, updatedAt }`) written and read
-with `node:fs/promises`, so persistence behaves identically under Bun and
-Node >= 22.19 (ADR-0007).
+versioned v3 document (`{ version: 3, selection, proactiveThreshold?,
+updatedAt }`) written and read with `node:fs/promises`, so persistence behaves
+identically under Bun and Node >= 22.19 (ADR-0007/0008).
 
 - Writes are atomic: a sibling temp file is renamed over the target, so a crash
  never leaves a half-written state file.
 - Reads are total: malformed JSON, an unknown version, or an invalid selection
  is moved aside as `state.json.corrupt-<timestamp>` and treated as "no
  selection". A broken file never blocks compaction.
-- A v1 file is upgraded lazily on load. The original bytes are kept once in
- `state.json.v1.bak`; loading again never rewrites a v2 file.
+- A v1 or v2 file is upgraded lazily on load. The original bytes are kept once
+ in `state.json.v1.bak` / `state.json.v2.bak`; loading again never rewrites a
+ v3 file. The v3 migration adds an optional `proactiveThreshold` (ADR-0008).
 - `/compact-model` selections are written through before success is reported. If
  the write fails, the choice still applies to the current session and the
  warning says so.
 
-To run the v1 -> v2 migration explicitly after upgrading (safe to re-run):
+To run the v1/v2 -> v3 migration explicitly after upgrading (safe to re-run):
 
 ```bash
 bun run migrate-state
 ```
 
-It reports `missing`, `already-v2`, `migrated`, or `quarantined`, and never
+It reports `missing`, `already-v3`, `migrated`, or `quarantined`, and never
 creates a file when none exists. The script is not shipped in the npm package;
 lazy migration already covers normal use.
 
@@ -266,6 +267,67 @@ When it abstains - no selection, or a selection equal to qi's `compactionModel` 
 the host owns compaction and the extension cannot observe or deduplicate
 host-side calls. Fixing that case needs a qi-core change, which ADR 0001
 forbids for this repository.
+
+## Proactive threshold compaction
+
+The host already starts a background compaction at its own
+`compaction.thresholdRatio` (default 0.8). This extension can start earlier, so
+the summary has time to be ready before the hard context limit
+(R-SUMMODEL-022/023, ADR-0008):
+
+- At the end of a turn, when an extension selection is effective and context
+ usage reaches the threshold (default 0.75), the extension asks the host for one
+ background compaction and shows: `Context at NN% - pausing to summarise with
+ <ref> before the limit.`
+- The next turn waits for that summary call to settle before proceeding, so a
+ fast follow-up prompt cannot race past the limit mid-summary.
+- The notice repeats only after usage grows another 5 percentage points.
+
+Tuning:
+
+- `QI_COMPACT_THRESHOLD=0.7` sets the threshold. Finite values are clamped to
+ `[0.5, 0.95]`; `QI_COMPACT_THRESHOLD=off` disables proactive compaction
+ entirely.
+- The env var overrides a persisted `proactiveThreshold` in `state.json`. There
+ is no slash command for it yet; use the env var.
+
+Proactive compaction is completely inert when no extension selection resolves,
+when you have deferred to qi (`/compact-model host`), when the summariser is
+capability-blocked, or when it is off. In those cases qi's own threshold
+compaction behaves exactly as if this extension were absent.
+
+**Known limitations (ADR-0008):** the extension cannot change qi's own
+`compaction.thresholdRatio`, cannot observe a background result the host
+discards as stale, and cannot force the hot-swap earlier than the host's next
+safe boundary. Waiting for a proactive summary to *start* is bounded, because
+the host resolves auth before invoking the hook.
+
+## Troubleshooting the compaction cascade
+
+A real incident produced this sequence. Each line has a different cause and
+remedy:
+
+```
+Error: error code: 504
+Warning: Compaction failed: Turn prefix summarization failed: error code: 504
+Response was truncated before completion.
+Warning: Compaction failed: Summarization failed: The operation was aborted.
+Error: Context overflow recovery failed: Summarization failed: 400:
+  {"message":"Tool calls and tool messages are not supported", ... "provider_name":"ScaleDown"}
+```
+
+| Line | Cause | What to do |
+| --- | --- | --- |
+| `Turn prefix summarization failed: 504` | The host's own summarisation path (a split-turn preparation) timed out. The extension never intercepts this internal call (ADR-0001). | Retry; choose a faster summariser with `/compact-model test`; if it repeats, the provider is overloaded. |
+| `Summarization failed: The operation was aborted.` | A compaction was superseded (overflow recovery or a newer request aborted the old one). `/compact` appeared to do nothing when later calls coalesced into the dead flight. | Upgrade: aborted owners now release every waiter and a dead flight is dropped after 250 ms, so the next `/compact` starts a fresh host call (R-SUMMODEL-025). |
+| `400: Tool calls and tool messages are not supported` | The summariser cannot accept a coding transcript. This is a permanent model-choice error, not a timeout. | The extension now blocks that model for the session, warns once, and falls back to qi's built-in compaction. Pick a tool-capable model with `/compact-model`, or `/compact-model host`. |
+| `Context overflow recovery failed: ... 400 ... ScaleDown` | qi's own `compactionModel` setting points at the same incompatible model, and host overflow recovery uses it independently of this extension. | Change it in qi: **Settings -> Compaction model** (the extension cannot write qi settings, ADR-0005). |
+| Context grows to the limit and every automatic compaction fails | Nothing started a summary early enough. | Keep proactive compaction enabled (default 0.75) or lower `QI_COMPACT_THRESHOLD`; run `/compact-model status` to confirm which model is effective. |
+
+Set `QI_COMPACT_DEBUG=1` to see flight lifecycle diagnostics on stderr:
+flight created/coalesced/serialised/settled/aborted/dropped, keys and kinds,
+error classes, and proactive ratios. No message content or credentials are
+logged.
 
 ## Settings that are forwarded
 

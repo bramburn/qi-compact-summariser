@@ -32,10 +32,29 @@ export interface SummariserSession {
 	reportedMigration?: boolean;
 	/** In-flight extension compaction, if any (R-SUMMODEL-019, ADR-0006). */
 	flight?: CompactionFlight;
+	/**
+	 * Summariser refs that rejected tool messages with a permanent 4xx
+	 * (R-SUMMODEL-024). The extension abstains for these for the rest of the
+	 * session so qi's built-in compaction can recover.
+	 */
+	capabilityBlockedRefs: Set<string>;
+	/** Actionable capability warning already shown in this session. */
+	warnedCapability?: boolean;
+	/** qi-compactionModel capability advisory already shown in this session. */
+	warnedHostCapability?: boolean;
+	/**
+	 * Deferred for a pending proactive compaction (R-SUMMODEL-022/023). Settled
+	 * when the summariser call starts/settles or the host reports a result.
+	 */
+	proactiveWait?: { promise: Promise<void>; resolve: () => void };
+	/** Usage ratio of the last proactive notice, for the 5-point band. */
+	proactiveNotifiedAt?: number;
+	/** Persisted proactive threshold (state v3); env overrides it. */
+	proactiveThreshold?: number;
 }
 
 export function createSummariserSession(): SummariserSession {
-	return { candidates: [], warnedRefs: new Set() };
+	return { candidates: [], warnedRefs: new Set(), capabilityBlockedRefs: new Set() };
 }
 
 function describeError(error: unknown): string {
@@ -67,12 +86,18 @@ export async function hydrateSessionState(session: SummariserSession, ctx: Exten
 		ctx.ui.notify(loaded.problem, "warning");
 	}
 
-	if (loaded.migratedFrom === 1 && !session.reportedMigration) {
+	if (loaded.migratedFrom !== undefined && !session.reportedMigration) {
 		session.reportedMigration = true;
-		ctx.ui.notify("Compaction summariser state upgraded to version 2 (ADR-0007).", "info");
+		ctx.ui.notify(
+			`Compaction summariser state upgraded to version 3 (was version ${loaded.migratedFrom}; ADR-0007).`,
+			"info",
+		);
 	}
 
 	if (loaded.state.selection) {
 		session.selection = loaded.state.selection;
+	}
+	if (loaded.state.proactiveThreshold !== undefined) {
+		session.proactiveThreshold = loaded.state.proactiveThreshold;
 	}
 }

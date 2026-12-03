@@ -71,7 +71,7 @@ describe("lazy v1 -> v2 migration", () => {
 		expect(loaded.state.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 
 		const onDisk = JSON.parse(readFileSync(getStatePath(), "utf8"));
-		expect(onDisk.version).toBe(2);
+		expect(onDisk.version).toBe(3);
 		expect(onDisk.selection).toEqual({ provider: "cheap-provider", modelId: "big-output" });
 		expect(readFileSync(`${getStatePath()}.v1.bak`, "utf8")).toBe(original);
 	});
@@ -111,16 +111,17 @@ describe("runStateMigration", () => {
 		expect(existsSync(stateDir())).toBe(false);
 	});
 
-	it("reports already-v2 for a v2 file", async () => {
+	it("migrates a v2 file to v3", async () => {
 		writeFileSync(getStatePath(), JSON.stringify({ version: 2, selection: null, updatedAt: "x" }), "utf8");
-		expect(await runStateMigration(getStatePath())).toEqual({ outcome: "already-v2" });
+		expect(await runStateMigration(getStatePath())).toEqual({ outcome: "migrated" });
+		expect(JSON.parse(readFileSync(getStatePath(), "utf8")).version).toBe(3);
 	});
 
 	it("reports migrated for a v1 file", async () => {
 		writeV1();
 		const result = await runStateMigration(getStatePath());
 		expect(result.outcome).toBe("migrated");
-		expect(JSON.parse(readFileSync(getStatePath(), "utf8")).version).toBe(2);
+		expect(JSON.parse(readFileSync(getStatePath(), "utf8")).version).toBe(3);
 	});
 
 	it("reports quarantined for a corrupt file", async () => {

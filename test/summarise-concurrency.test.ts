@@ -233,6 +233,112 @@ describe("single-flight compaction", () => {
 		expect(session.flight).toBeUndefined();
 	});
 
+	it("releases a coalesced waiter when the owner aborts, then starts a fresh flight (R1)", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		const { context } = setup();
+		const ownerFlight = deferred<CompactionResult>();
+		compactMock.mockReturnValue(ownerFlight.promise);
+		const session = createSummariserSession();
+		const preparation = fakeCompactEvent().preparation;
+		const controller = new AbortController();
+
+		const owner = handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation, signal: controller.signal }),
+			context.ctx,
+			session,
+		);
+		await vi.waitFor(() => expect(compactMock).toHaveBeenCalledTimes(1));
+
+		const waiter = handleSessionBeforeCompact(fakeCompactEvent({ preparation }), context.ctx, session);
+		await vi.waitFor(() => expect(context.notifications.filter((n) => n.type === "info")).toHaveLength(1));
+
+		// The host aborts the owner's compaction, but the owner's promise never
+		// settles (the host ignored its own signal). The waiter must not hang.
+		controller.abort();
+		await expect(waiter).resolves.toBeUndefined();
+		expect(context.notifications.filter((n) => n.type === "warning")).toEqual([]);
+
+		// The dead flight must not poison the next /compact: a fresh host call runs.
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("fresh"));
+		const fresh = await handleSessionBeforeCompact(fakeCompactEvent({ preparation }), context.ctx, session);
+		expect(fresh?.compaction?.summary).toBe("fresh");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+
+		// The dead owner settling later must not clobber the newer state.
+		ownerFlight.resolve(fakeCompactionResult("owner"));
+		await owner;
+	});
+
+	it("never leaves a flight behind when pre-call code throws (R2)", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		const { context } = setup();
+		const session = createSummariserSession();
+		vi.spyOn(context.ctx.modelRegistry, "getApiKeyAndHeaders").mockRejectedValueOnce(new Error("boom"));
+
+		const result = await handleSessionBeforeCompact(fakeCompactEvent(), context.ctx, session);
+
+		expect(result).toBeUndefined();
+		expect(compactMock).not.toHaveBeenCalled();
+		expect(session.flight).toBeUndefined();
+		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
+	});
+
+	it("serialises identical entry lists whose kinds differ (R3)", async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		const { context } = setup();
+		const firstFlight = deferred<CompactionResult>();
+		compactMock.mockReturnValueOnce(firstFlight.promise);
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("full"));
+		const session = createSummariserSession();
+		const base = fakeCompactEvent().preparation as unknown as Record<string, unknown>;
+
+		const prefixEvent = fakeCompactEvent({
+			preparation: { ...base, mode: "turn-prefix" } as unknown as SessionBeforeCompactEvent["preparation"],
+		});
+		const fullEvent = fakeCompactEvent({
+			preparation: { ...base, mode: "full" } as unknown as SessionBeforeCompactEvent["preparation"],
+		});
+
+		const first = handleSessionBeforeCompact(prefixEvent, context.ctx, session);
+		await vi.waitFor(() => expect(compactMock).toHaveBeenCalledTimes(1));
+
+		const second = handleSessionBeforeCompact(fullEvent, context.ctx, session);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(context.notifications.filter((n) => n.type === "info")).toHaveLength(0);
+
+		firstFlight.resolve(fakeCompactionResult("prefix"));
+		const [a, b] = await Promise.all([first, second]);
+		expect(a?.compaction?.summary).toBe("prefix");
+		expect(b?.compaction?.summary).toBe("full");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('serialises "default"-key flights instead of coalescing (R4)', async () => {
+		await saveSelection(summariserModel.provider, summariserModel.id);
+		const { context } = setup();
+		const firstFlight = deferred<CompactionResult>();
+		compactMock.mockReturnValueOnce(firstFlight.promise);
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("second"));
+		const session = createSummariserSession();
+
+		// No messagesToSummarize -> flightKey falls back to "default".
+		const opaque = { firstKeptEntryId: "entry-1" } as unknown as SessionBeforeCompactEvent["preparation"];
+
+		const first = handleSessionBeforeCompact(fakeCompactEvent({ preparation: opaque }), context.ctx, session);
+		await vi.waitFor(() => expect(compactMock).toHaveBeenCalledTimes(1));
+
+		const second = handleSessionBeforeCompact(fakeCompactEvent({ preparation: opaque }), context.ctx, session);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(context.notifications.filter((n) => n.type === "info")).toHaveLength(0);
+
+		firstFlight.resolve(fakeCompactionResult("first"));
+		const [, b] = await Promise.all([first, second]);
+		expect(b?.compaction?.summary).toBe("second");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+	});
+
 	it("abstains before the guard when the selection equals qi's compaction model", async () => {
 		await saveSelection(summariserModel.provider, summariserModel.id);
 		hostCompactionModel = { provider: summariserModel.provider, modelId: summariserModel.id };
