@@ -1,5 +1,6 @@
+import type { CompactionResult } from "@bramburn/qi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { flightKey, isTransientProviderError } from "../src/inflight.ts";
+import { awaitFlight, dropDeadFlight, flightKey, flightKind, isTransientProviderError } from "../src/inflight.ts";
 
 function preparation(overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
@@ -69,5 +70,86 @@ describe("isTransientProviderError", () => {
 	it("accepts non-Error values", () => {
 		expect(isTransientProviderError("error code: 504")).toBe(true);
 		expect(isTransientProviderError(42)).toBe(false);
+	});
+});
+
+describe("flightKind", () => {
+	it("derives kind from split-turn preparations", () => {
+		expect(flightKind(preparation({ isSplitTurn: true, turnPrefixMessages: [{ role: "user" }] }))).toBe(
+			"turn-prefix",
+		);
+		expect(flightKind(preparation())).toBe("full");
+	});
+
+	it("honours explicit mode and isPrefix discriminators", () => {
+		expect(flightKind(preparation({ mode: "turn-prefix" }))).toBe("turn-prefix");
+		expect(flightKind(preparation({ isPrefix: true }))).toBe("turn-prefix");
+		expect(flightKind(preparation({ isPrefix: false }))).toBe("full");
+	});
+
+	it("returns unknown for opaque preparations", () => {
+		expect(flightKind(undefined)).toBe("unknown");
+		expect(flightKind("garbage")).toBe("unknown");
+	});
+});
+
+describe("awaitFlight", () => {
+	const result = (summary: string) => ({ summary, firstKeptEntryId: "e", tokensBefore: 1 }) as CompactionResult;
+
+	function flightOf(promise: Promise<CompactionResult | undefined>, ownerSignal?: AbortSignal) {
+		return { key: "k", startedAt: 0, notifiedDuplicate: false, ownerSignal, promise };
+	}
+
+	it("resolves the flight result when it settles", async () => {
+		const flight = flightOf(Promise.resolve(result("done")));
+		await expect(awaitFlight(flight)).resolves.toEqual(result("done"));
+	});
+
+	it("resolves undefined as soon as the owner aborts", async () => {
+		const controller = new AbortController();
+		const flight = flightOf(new Promise<CompactionResult | undefined>(() => {}), controller.signal);
+		const waiting = awaitFlight(flight);
+		controller.abort();
+		await expect(waiting).resolves.toBeUndefined();
+	});
+
+	it("resolves undefined when the waiter aborts", async () => {
+		const controller = new AbortController();
+		const flight = flightOf(new Promise<CompactionResult | undefined>(() => {}));
+		const waiting = awaitFlight(flight, controller.signal);
+		controller.abort();
+		await expect(waiting).resolves.toBeUndefined();
+	});
+
+	it("resolves undefined on a rejected flight", async () => {
+		const flight = flightOf(Promise.reject(new Error("nope")) as Promise<CompactionResult | undefined>);
+		await expect(awaitFlight(flight)).resolves.toBeUndefined();
+	});
+});
+
+describe("dropDeadFlight", () => {
+	it("drops an aborted, never-settling flight after the grace period", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const session = {
+			flight: {
+				key: "k",
+				startedAt: 0,
+				notifiedDuplicate: false,
+				ownerSignal: controller.signal,
+				promise: new Promise<CompactionResult | undefined>(() => {}),
+			},
+		};
+		await dropDeadFlight(session, 10);
+		expect(session.flight).toBeUndefined();
+	});
+
+	it("keeps a healthy flight", async () => {
+		const session = {
+			flight: { key: "k", startedAt: 0, notifiedDuplicate: false, promise: Promise.resolve(undefined) },
+		};
+		const flight = session.flight;
+		await dropDeadFlight(session, 10);
+		expect(session.flight).toBe(flight);
 	});
 });

@@ -20,9 +20,18 @@ import {
 	type SessionBeforeCompactEvent,
 } from "@bramburn/qi-coding-agent";
 import { loadSelection, stateFields } from "./config.ts";
+import { debugLog } from "./debug.ts";
 import { planSummariser, type SummariserPlan } from "./effective.ts";
+import { classifyCompactionError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
-import { type CompactionFlight, flightKey, isTransientProviderError } from "./inflight.ts";
+import {
+	awaitFlight,
+	type CompactionFlight,
+	dropDeadFlight,
+	flightKey,
+	flightKind,
+	isTransientProviderError,
+} from "./inflight.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -157,15 +166,32 @@ export async function handleSessionBeforeCompact(
 
 	const settings: SummariserSettings = await loadSummariserSettings(ctx.cwd).catch(() => ({}));
 
-	// --- single-flight guard (R-SUMMODEL-019/020, ADR-0006) ---
+	// --- single-flight guard (R-SUMMODEL-019/020/025, ADR-0006) ---
 	// Everything from here to the flight assignment is synchronous, so two
 	// concurrent invocations cannot both create a flight.
 	const key = flightKey(event.preparation);
+	const kind = flightKind(event.preparation);
+	debugLog(`hook key=${key} kind=${kind} reason=${event.reason}`);
+
 	for (;;) {
 		const active = session.flight;
 		if (!active) break;
 
-		if (active.key === key) {
+		// A flight whose owner was aborted may never settle (the host can ignore
+		// its own signal). Never wait on it forever: give it a bounded grace and
+		// start fresh, otherwise every later `/compact` coalesces into a corpse
+		// and appears to do nothing (R-SUMMODEL-025).
+		if (active.ownerSignal?.aborted) {
+			debugLog(`hook: flight ${active.key} owner aborted; bounded grace`);
+			await dropDeadFlight(session);
+			if (event.signal.aborted) return undefined;
+			continue;
+		}
+
+		// Coalesce only genuinely identical work. The `"default"` fallback key and
+		// a differing kind both serialise: reusing the wrong result is worse than
+		// waiting for a second call (R-SUMMODEL-025).
+		if (active.key === key && key !== "default" && active.kind === kind) {
 			// Duplicate of the running compaction: reuse its result, never issue a
 			// second summarisation call.
 			if (event.signal.aborted) return undefined;
@@ -176,14 +202,16 @@ export async function handleSessionBeforeCompact(
 					"info",
 				);
 			}
-			const shared = await active.promise;
+			debugLog(`hook: coalesced into flight ${active.key}`);
+			const shared = await awaitFlight(active, event.signal);
 			if (event.signal.aborted) return undefined;
 			return shared ? { compaction: shared } : undefined;
 		}
 
-		// Different preparation: serialise behind the current flight so two
-		// summarisation calls never run in parallel.
-		await active.promise;
+		// Different preparation (or different kind): serialise behind the current
+		// flight so two summarisation calls never run in parallel.
+		debugLog(`hook: serialising behind flight ${active.key}`);
+		await awaitFlight(active, event.signal);
 		if (event.signal.aborted) return undefined;
 	}
 
@@ -192,13 +220,16 @@ export async function handleSessionBeforeCompact(
 	let resolveFlight!: (result: CompactionResult | undefined) => void;
 	const flight: CompactionFlight = {
 		key,
+		kind,
 		startedAt: Date.now(),
 		notifiedDuplicate: false,
+		ownerSignal: event.signal,
 		promise: new Promise<CompactionResult | undefined>((resolve) => {
 			resolveFlight = resolve;
 		}),
 	};
 	session.flight = flight;
+	debugLog(`flight ${key}/${kind}: created`);
 
 	try {
 		const result = await deps.compact(
@@ -217,12 +248,14 @@ export async function handleSessionBeforeCompact(
 			settings.summaryMaxTokens,
 		);
 		resolveFlight(result);
+		debugLog(`flight ${key}: resolved`);
 
 		if (event.signal.aborted) return undefined;
 
 		return { compaction: result };
 	} catch (error) {
 		resolveFlight(undefined);
+		debugLog(`flight ${key}: rejected (${classifyCompactionError(error)})`);
 		if (event.signal.aborted) return undefined;
 		ctx.ui.notify(
 			isTransientProviderError(error)
@@ -232,6 +265,9 @@ export async function handleSessionBeforeCompact(
 		);
 		return undefined;
 	} finally {
-		if (session.flight === flight) session.flight = undefined;
+		if (session.flight === flight) {
+			session.flight = undefined;
+			debugLog(`flight ${key}: cleared`);
+		}
 	}
 }
