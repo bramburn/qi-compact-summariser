@@ -169,6 +169,81 @@ describe("ScaleDown request shaping", () => {
 		expect(summaryMaxTokens).toBe(16_384);
 	});
 
+	it("preserves message boundaries and shapes the chunk window on the gateway route", async () => {
+		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			maxTokens: 4_000,
+			contextWindow: 1_000_000,
+		});
+		const fake = fakeRegistry({ models: [sessionModel, bigGateway] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		hostCompactionModel = { provider: bigGateway.provider, modelId: bigGateway.id };
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("## Goal\n\nFix the test."));
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+
+		expect(result?.compaction?.summary).toContain("Fix the test.");
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		const [prep, model] = lastCall();
+		const shaped = prep as unknown as { messagesToSummarize: { role: string }[]; isSplitTurn: boolean };
+		expect(shaped.messagesToSummarize.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"role":"tool');
+		expect((model as { contextWindow: number }).contextWindow).toBe(200_000);
+		expect((model as { maxTokens: number }).maxTokens).toBe(4_000);
+	});
+
+	it("honours QI_SCALEDOWN_CHUNK_TOKENS and clamps it to the registry window", async () => {
+		const bigGateway = fakeModel("openrouter", "scaledown/summarize", {
+			baseUrl: "https://openrouter.ai/api/v1",
+			maxTokens: 4_000,
+			contextWindow: 1_000_000,
+		});
+		const fake = fakeRegistry({ models: [sessionModel, bigGateway] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		hostCompactionModel = { provider: bigGateway.provider, modelId: bigGateway.id };
+		process.env.QI_SCALEDOWN_CHUNK_TOKENS = "500000";
+		try {
+			compactMock.mockResolvedValueOnce(fakeCompactionResult("ok"));
+			await handleSessionBeforeCompact(
+				fakeCompactEvent({ preparation: { ...preparation() } as never }),
+				context.ctx,
+				createSummariserSession(),
+			);
+		} finally {
+			delete process.env.QI_SCALEDOWN_CHUNK_TOKENS;
+		}
+		const [, model] = lastCall();
+		expect((model as { contextWindow: number }).contextWindow).toBe(500_000);
+	});
+
+	it("keeps the split-turn prefix on the gateway route so the host can chunk both", async () => {
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("ok"));
+		await handleSessionBeforeCompact(
+			fakeCompactEvent({
+				preparation: {
+					...preparation(),
+					isSplitTurn: true,
+					turnPrefixMessages: [
+						{ role: "user", content: [{ type: "text", text: "start of the turn" }], timestamp: 9 },
+					],
+				} as never,
+			}),
+			context.ctx,
+			createSummariserSession(),
+		);
+		const [prep] = lastCall();
+		const shaped = prep as unknown as { isSplitTurn: boolean; turnPrefixMessages: { role: string }[] };
+		expect(shaped.isSplitTurn).toBe(true);
+		expect(shaped.turnPrefixMessages).toHaveLength(1);
+		expect(JSON.stringify(shaped.turnPrefixMessages)).toContain("start of the turn");
+	});
+
 	it("abstains before any call when flattening produces no text", async () => {
 		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
 		const { context } = setup();

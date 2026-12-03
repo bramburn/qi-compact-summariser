@@ -26,12 +26,16 @@ import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlight, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
 import { settleProactive } from "./proactive.ts";
 import {
+	flattenMessagesForGateway,
 	flattenTranscript,
 	isScaleDownStreamingRejection,
 	isScaleDownSummariser,
+	resolveGatewayChunkWindow,
 	resolveScaleDownBudget,
 	type ScaleDownRoute,
 	scaleDownRoute,
+	shapeGatewayModel,
+	shapePreparationForGateway,
 	shapePreparationForPlainText,
 	shapeScaleDownModel,
 	unwrapScaleDownSummary,
@@ -213,21 +217,38 @@ export async function handleSessionBeforeCompact(
 	let scaleDownBudget: number | undefined;
 	let scaleDownRouteKind: ScaleDownRoute | undefined;
 	if (scaleDown) {
-		const flattened = flattenTranscript([
-			...event.preparation.messagesToSummarize,
-			...event.preparation.turnPrefixMessages,
-		]);
-		if (flattened.trim().length === 0) {
-			debugLog(`hook: ${ref} flatten produced no text; abstaining`);
-			return undefined;
-		}
 		scaleDownBudget = resolveScaleDownBudget(model);
 		scaleDownRouteKind = scaleDownRoute(model);
-		callPreparation = shapePreparationForPlainText(event.preparation, flattened);
 		callModel = shapeScaleDownModel(model);
 		callThinking = "off";
 		callSummaryMaxTokens = Math.min(settings.summaryMaxTokens ?? scaleDownBudget, scaleDownBudget);
-		debugLog(`hook: scaledown route=${scaleDownRouteKind} budget=${scaleDownBudget}`);
+		if (scaleDownRouteKind === "gateway") {
+			// Gateway responses are plain text (W-39), so the host's chunker and
+			// outer truncation guard are enough: keep message boundaries and let
+			// qi map-reduce large spans instead of sending one giant request.
+			const gatewayHistory = flattenMessagesForGateway(event.preparation.messagesToSummarize);
+			const gatewayPrefix = flattenMessagesForGateway(event.preparation.turnPrefixMessages);
+			if (gatewayHistory.length === 0 && gatewayPrefix.length === 0) {
+				debugLog(`hook: ${ref} gateway flatten produced no messages; abstaining`);
+				return undefined;
+			}
+			callPreparation = shapePreparationForGateway(event.preparation, gatewayHistory, gatewayPrefix);
+			callModel = shapeGatewayModel(callModel);
+			debugLog(
+				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gatewayHistory.length} chunkWindow=${resolveGatewayChunkWindow(model)}`,
+			);
+		} else {
+			const flattened = flattenTranscript([
+				...event.preparation.messagesToSummarize,
+				...event.preparation.turnPrefixMessages,
+			]);
+			if (flattened.trim().length === 0) {
+				debugLog(`hook: ${ref} flatten produced no text; abstaining`);
+				return undefined;
+			}
+			callPreparation = shapePreparationForPlainText(event.preparation, flattened);
+			debugLog(`hook: scaledown route=direct budget=${scaleDownBudget}`);
+		}
 	}
 
 	// --- single-flight guard (R-SUMMODEL-019/020/025, ADR-0006) ---
