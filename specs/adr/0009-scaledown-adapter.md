@@ -144,3 +144,67 @@ Live testing against qi 0.85.2 produced two corrections:
    `unwrapScaleDownSummary` therefore accepts plain text on the gateway route
    only; the direct route stays fail-closed. Gateway truncation is left to the
    host's outer finish-reason check.
+
+## Addendum 2 (2026-12-06): chunk-safe gateway shaping
+
+The single-message flatten was justified by the need to see ScaleDown's inner
+`finish_reason` for the WHOLE summary. W-39 falsified that premise on the
+gateway: OpenRouter returns plain markdown, so the host's outer finish-reason
+check is the truncation signal there. One message now costs everything and buys
+nothing:
+
+- `generateSummaryWithUsage()` in
+ `dist/core/compaction/compaction.js` computes
+ `budget = min(MAX_CHUNK_TOKENS=100_000, max(MIN_CHUNK_TOKENS=20_000,
+ floor((model.contextWindow || 128_000) * 0.4)))`, then
+ `if (total <= budget || currentMessages.length < 2) chunks.push(currentMessages)`.
+ A one-message preparation therefore always bypasses chunking, and a 1.2M-token
+ span becomes one request that exceeds the gateway window (400) or its timeout
+ (504).
+- Because failures never persist (R-SUMMODEL-007), that span never shrinks, so
+ every retry is larger than the last. A live 1.2M session looped on this.
+
+### Decisions
+
+1. **Gateway: per-message flattening.** Message count and order are preserved;
+ system and empty messages are dropped; tool calls/results are rendered as text
+ inside user/assistant messages. No `tool`/`toolResult` role survives. The host
+ sees N messages, so its chunker, sequential folding, and split-and-retry
+ (`MAX_SPLIT_DEPTH=2`) apply unchanged.
+2. **Gateway: shaped window.** `shapeGatewayModel()` lowers `contextWindow` to
+ `resolveGatewayChunkWindow()`: default 200000, `QI_SCALEDOWN_CHUNK_TOKENS`
+ override, clamped to [16000, registry window], malformed values ignored. That
+ yields ~80k-token chunks instead of the 100k cap. Shaping only; the host owns
+ every chunk decision (R-SUMMODEL-006 as amended).
+3. **Direct: unchanged.** Single-message flatten stays (and the route is blocked
+ on streaming hosts, W-40). The single-message rule is now a direct-route rule.
+4. **Diagnostics.** Transient and truncation warnings report the span
+ (messages, `tokensBefore`, chunk window) and, when `previousSummary` is absent,
+ the recovery recipe: compact once with a large-context non-ScaleDown model to
+ persist a baseline, then return to ScaleDown. `/compact-model status` prints the
+ shaped window for a gateway ScaleDown model.
+
+### G1/G2/G3 evidence (qi 0.85.2)
+
+- **G1 (span semantics).** `prepareCompactionResult()` scans backwards for the
+ last `compaction` entry, sets `boundaryStart` to the index of that entry's
+ `firstKeptEntryId` (or `prevCompactionIndex + 1`), and only then fills
+ `messagesToSummarize` from `boundaryStart` to the cut point. `previousSummary`
+ is passed separately and rendered as `<previous-summary>`. So a successful
+ compaction really does shrink the next span; failed ones (no compaction entry)
+ do not.
+- **G2 (chunk sizing).** `generateSummaryWithUsage()` reads only
+ `model.contextWindow` for the chunk budget (formula above) and
+ `model.maxTokens` (via `generateSummaryChunk`) for the output cap. `reserveTokens`
+ enters the output cap, not the chunk size. Shaping `contextWindow` is therefore
+ the correct lever.
+- **G3 (multi-chunk result shape).** `compact()` folds chunks by passing each
+ chunk's text as `previousSummary` to the next, then appends the file-operation
+ block once. The return value is one plain-text summary string, which the
+ gateway `allowPlainText` unwrap accepts unchanged; the outer `stopReason:
+ "length"` is thrown by `generateSummaryChunk()` and turned into a split retry
+ before the extension ever sees a result.
+
+Expected first-run cost: the initial compaction of a very large session is
+several sequential gateway requests. The recovery recipe is still the fastest
+way to unstick an already-huge session.
