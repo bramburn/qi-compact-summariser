@@ -114,6 +114,9 @@ export async function handleTurnEnd(
 		if (session.proactiveNotifiedAt !== undefined && ratio < session.proactiveNotifiedAt + NOTIFY_BAND) return;
 
 		const loaded = await deps.loadSelection();
+		// Re-check after the await: a compaction may have started while the state
+		// file was being read.
+		if (session.flight || session.proactiveWait) return;
 		const plan = planSummariser({
 			registry: ctx.modelRegistry,
 			session,
@@ -129,9 +132,7 @@ export async function handleTurnEnd(
 		if (session.capabilityBlockedRefs.has(ref)) return;
 
 		session.proactiveNotifiedAt = ratio;
-		debugLog(
-			`proactive: ratio=${ratio.toFixed(3)} threshold=${threshold} ref=${ref} reason=${ctx.getContextUsage() ? "usage" : "none"}`,
-		);
+		debugLog(`proactive: ratio=${ratio.toFixed(3)} threshold=${threshold} ref=${ref}`);
 
 		let resolve!: () => void;
 		const promise = new Promise<void>((done) => {
