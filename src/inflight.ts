@@ -8,7 +8,7 @@
 
 import type { CompactionResult } from "@bramburn/qi-coding-agent";
 import { debugLog } from "./debug.ts";
-import { classifyCompactionError } from "./errors.ts";
+import { classifyCompactionError, isAbortError } from "./errors.ts";
 
 export interface CompactionFlight {
 	/** Identity of the preparation being summarised; equal keys coalesce. */
@@ -103,38 +103,63 @@ export function flightKind(preparation: unknown): string {
 }
 
 /**
+ * Typed flight outcome: a waiter must be able to tell an abort (cancel
+ * silently, or retry fresh when only the owner died) from a genuine failure.
+ */
+export type FlightOutcome =
+	| { status: "resolved"; result: CompactionResult | undefined }
+	| { status: "aborted" }
+	| { status: "failed"; error: unknown };
+
+/**
  * Await a flight without ever blocking forever on a dead owner
  * (R-SUMMODEL-025).
  *
- * Resolves early with `undefined` when the OWNER aborts (its `compact()` will
- * reject or has already rejected) or when the WAITER aborts. The flight's own
- * `finally` still clears `session.flight`, so a later invocation starts fresh.
- * Aborts are silent (R-SUMMODEL-009).
+ * Returns an outcome instead of a bare result, so callers can distinguish the
+ * OWNER aborting from the WAITER aborting from an owner rejection. The
+ * flight's own `finally` still clears `session.flight`, so a later invocation
+ * starts fresh. Aborts are silent (R-SUMMODEL-009).
+ */
+export async function awaitFlightOutcome(flight: CompactionFlight, waiterSignal?: AbortSignal): Promise<FlightOutcome> {
+	const ownerSignal = flight.ownerSignal;
+	return new Promise<FlightOutcome>((resolve) => {
+		let settled = false;
+		const finish = (outcome: FlightOutcome) => {
+			if (settled) return;
+			settled = true;
+			ownerSignal?.removeEventListener("abort", onAbort);
+			waiterSignal?.removeEventListener("abort", onAbort);
+			resolve(outcome);
+		};
+		const onAbort = () => {
+			debugLog(`flight ${flight.key}: waiter released by abort (owner=${ownerSignal?.aborted === true})`);
+			finish({ status: "aborted" });
+		};
+
+		flight.promise.then(
+			(result) => finish({ status: "resolved", result }),
+			(error) => finish(isAbortError(error) ? { status: "aborted" } : { status: "failed", error }),
+		);
+		ownerSignal?.addEventListener("abort", onAbort, { once: true });
+		waiterSignal?.addEventListener("abort", onAbort, { once: true });
+		if (ownerSignal?.aborted || waiterSignal?.aborted) {
+			debugLog(`flight ${flight.key}: waiter released by abort (owner=${ownerSignal?.aborted === true})`);
+			finish({ status: "aborted" });
+		}
+	});
+}
+
+/**
+ * Compatibility wrapper for callers that only need the result. Resolves
+ * `undefined` for aborts and failures alike; use {@link awaitFlightOutcome}
+ * when the distinction matters.
  */
 export async function awaitFlight(
 	flight: CompactionFlight,
 	waiterSignal?: AbortSignal,
 ): Promise<CompactionResult | undefined> {
-	const ownerSignal = flight.ownerSignal;
-	return new Promise<CompactionResult | undefined>((resolve) => {
-		let settled = false;
-		const finish = (result: CompactionResult | undefined) => {
-			if (settled) return;
-			settled = true;
-			ownerSignal?.removeEventListener("abort", onAbort);
-			waiterSignal?.removeEventListener("abort", onAbort);
-			resolve(result);
-		};
-		const onAbort = () => finish(undefined);
-
-		flight.promise.then(finish, () => finish(undefined));
-		ownerSignal?.addEventListener("abort", onAbort, { once: true });
-		waiterSignal?.addEventListener("abort", onAbort, { once: true });
-		if (ownerSignal?.aborted || waiterSignal?.aborted) {
-			debugLog(`flight ${flight.key}: waiter released by abort (owner=${ownerSignal?.aborted === true})`);
-			finish(undefined);
-		}
-	});
+	const outcome = await awaitFlightOutcome(flight, waiterSignal);
+	return outcome.status === "resolved" ? outcome.result : undefined;
 }
 
 /**
