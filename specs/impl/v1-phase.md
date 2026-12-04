@@ -49,6 +49,7 @@
 | W-43 | 48k gateway chunk target with host-formula window shaping and oversized-message segmentation | W-42 | R-SUMMODEL-034, ADR-0011 | `test/scaledown.test.ts`, `test/summarise-scaledown.test.ts` |
 | W-44 | Direct-route ScaleDown selection guard: refusal in `/compact-model`, candidate annotation, status warning, proactive inertness | W-43 | R-SUMMODEL-035, ADR-0011 | `test/command.test.ts`, `test/candidates.test.ts`, `test/proactive.test.ts` |
 | W-45 | Session-model fallback when `hostRef` is ScaleDown/capability-blocked, including later blocked compactions | W-44 | R-SUMMODEL-007, R-SUMMODEL-008, R-SUMMODEL-035, ADR-0011 | `test/summarise-scaledown.test.ts`, `test/summarise-capability.test.ts`, `test/summarise-concurrency.test.ts` |
+| W-46 | Abort terminates the intercepted host run: `{ cancel: true }` at every observation point, total abort detection, typed flight outcomes, silent proactive abort handling | W-45 | R-SUMMODEL-009, R-SUMMODEL-025, R-SUMMODEL-036, ADR-0012 | `test/abort-cancels-host-run.test.ts`, `test/errors.test.ts`, `test/inflight.test.ts`, `test/incident-replay.test.ts`, `test/proactive.test.ts`, `test/summarise-concurrency.test.ts` |
 
 ## Verification strategy
 

@@ -780,3 +780,38 @@ Acceptance criteria:
  auth failure, the hook returns `undefined` without throwing.
 
 Source: ADR-0011.
+
+## R-SUMMODEL-036: Abort terminates the intercepted host run
+
+Priority: must
+
+Statement: Whenever `session_before_compact` observes an abort - the event
+signal is already aborted, or a caught error classifies as `abort` including
+wrapped/cause-chained fetch aborts - the extension returns `{ cancel: true }`
+so qi terminates the run as `Compaction cancelled` and reports it silently. It
+never abstains (`undefined`) into a host fallback that would summarise with the
+same dead signal, and never calls the session-model fallback with an aborted
+signal. Non-abort failures keep their existing warnings and fallback, and
+pre-call abstention remains `undefined`.
+
+Acceptance criteria:
+
+- AC1: An already-aborted entry signal returns `{ cancel: true }` without
+ calling `compact()` or notifying.
+- AC2: An adapter rejection of `Summarization failed: The operation was
+ aborted.` returns `{ cancel: true }` with no warning, no capability block,
+ and no retained flight.
+- AC3: A transient adapter failure whose signal aborts before the fallback
+ returns `{ cancel: true }` and does not call the fallback.
+- AC4: A session-model fallback that itself rejects with an abort-shaped error
+ returns `{ cancel: true }` silently.
+- AC5: A coalesced waiter whose owner aborted but whose own signal is live
+ drops the dead flight and issues a fresh call; a waiter whose own signal is
+ aborted returns `{ cancel: true }`.
+- AC6: A `504` with a live signal still returns `undefined` with one transient
+ warning, and a ScaleDown `400` still returns `undefined` with one capability
+ block.
+- AC7: Abort-shaped and host typed-skip errors from proactive `ctx.compact`
+ are silent, and an aborted watcher flight does not remain in `session.flight`.
+
+Source: ADR-0012, R-SUMMODEL-009, R-SUMMODEL-025.

@@ -387,7 +387,7 @@ cleared key prevents the host from continuing to use the imported model.
   error, the truncation guard itself - emits one warning and returns, so
   compaction falls through to the session model. It never produces a
   `Compaction failed:` banner and never emits `session_compact_failed`.
-- **Aborts are silent.** An aborted compaction returns without notifying.
+- **Aborts are silent.** An aborted compaction notifies nobody and terminates the host run with `{ cancel: true }` (ADR-0012), so qi never re-summarises with an already-aborted signal.
 - **No selection, no effect.** With nothing configured the hook returns
   `undefined` before doing any I/O beyond reading the state file.
 - **No abandonware data.** State is extension-owned, versioned, and read
@@ -473,10 +473,16 @@ Error: Context overflow recovery failed: Summarization failed: 400:
 | Line | Cause | What to do |
 | --- | --- | --- |
 | `Turn prefix summarization failed: 504` | The host's own summarisation path (a split-turn preparation) timed out. The extension never intercepts this internal call (ADR-0001). | Retry; choose a faster summariser with `/compact-model test`; if it repeats, the provider is overloaded. |
-| `Summarization failed: The operation was aborted.` | A compaction was superseded (overflow recovery or a newer request aborted the old one). `/compact` appeared to do nothing when later calls coalesced into the dead flight. | Upgrade: aborted owners now release every waiter and a dead flight is dropped after 250 ms, so the next `/compact` starts a fresh host call (R-SUMMODEL-025). |
+| `Summarization failed: The operation was aborted.` | A compaction was superseded (overflow recovery or a newer request aborted the old one). Returning `undefined` made qi re-summarise with the same dead signal, which it then misreported as a failure. | Upgrade: the extension returns `{ cancel: true }` on every observed abort, so the host run terminates silently; aborted owners also release every waiter and a dead flight is dropped after 250 ms, so the next `/compact` starts a fresh call (R-SUMMODEL-009/025, ADR-0012). |
 | `400: Tool calls and tool messages are not supported` | The summariser cannot accept a coding transcript. This is a permanent model-choice error, not a timeout. | The extension now blocks that model for the session, warns once, and falls back to qi's built-in compaction. Pick a tool-capable model with `/compact-model`, or `/compact-model host`. |
 | `Context overflow recovery failed: ... 400 ... ScaleDown` | qi's own `compactionModel` setting points at the same incompatible model, and host overflow recovery uses it independently of this extension. | Change it in qi: **Settings -> Compaction model** (the extension cannot write qi settings, ADR-0005). |
 | Context grows to the limit and every automatic compaction fails | Nothing started a summary early enough. | Keep proactive compaction enabled (default 0.75) or lower `QI_COMPACT_THRESHOLD`; run `/compact-model status` to confirm which model is effective. |
+
+**Known limitation:** the extension can only cancel runs it intercepts. When it
+abstains entirely (a healthy non-adapter qi `compactionModel`, per ADR-0010),
+a superseded host-owned background run can still surface the host's own
+misclassified-abort warning. That is a qi-core bug, tracked separately; it
+cannot be fixed from this repository (ADR-0001).
 
 Set `QI_COMPACT_DEBUG=1` to see flight lifecycle diagnostics on stderr:
 flight created/coalesced/serialised/settled/aborted/dropped, keys and kinds,
