@@ -83,10 +83,12 @@ describe("incident cascade replay", () => {
 		expect(notifications.at(-1)?.message).toContain("504");
 		expect(session.flight).toBeUndefined();
 
-		// 2. Superseded compaction: silent, no warning, flight cleared.
+		// 2. Superseded compaction: cancels the host run silently, no warning,
+		// flight cleared. `{ cancel: true }` maps to "Compaction cancelled" in the
+		// host, so qi does not summarise again with a dead signal (ADR-0012).
 		const before = notifications.length;
 		compactMock.mockRejectedValueOnce(new Error("Summarization failed: The operation was aborted."));
-		expect(await handleSessionBeforeCompact(fakeCompactEvent(), ctx, session)).toBeUndefined();
+		expect(await handleSessionBeforeCompact(fakeCompactEvent(), ctx, session)).toEqual({ cancel: true });
 		expect(notifications).toHaveLength(before);
 		expect(session.flight).toBeUndefined();
 
