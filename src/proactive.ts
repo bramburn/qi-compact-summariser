@@ -17,8 +17,9 @@
 import type { ExtensionContext } from "@bramburn/qi-coding-agent";
 import { debugLog } from "./debug.ts";
 import { planSummariser } from "./effective.ts";
+import { classifyCompactionError, isAbortError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
-import { awaitFlight } from "./inflight.ts";
+import { awaitFlightOutcome } from "./inflight.ts";
 import { isUnsupportedScaleDownDirect } from "./providers/scaledown.ts";
 import type { SummariserSession } from "./session.ts";
 
@@ -77,6 +78,30 @@ export function settleProactive(session: SummariserSession): void {
 	if (!wait) return;
 	session.proactiveWait = undefined;
 	wait.resolve();
+}
+
+/** Host messages that mean "there was nothing to do", not a failure. */
+const HOST_SKIP = /Nothing to compact|Already compacted|nothing to summarize|no valid cut point/i;
+
+function isSilentProactiveError(error: unknown): boolean {
+	if (isAbortError(error) || classifyCompactionError(error) === "abort") return true;
+	const message = error instanceof Error ? error.message : String(error);
+	return HOST_SKIP.test(message);
+}
+
+/**
+ * `ctx.compact({ background: true, onError })` handler. Aborts (including a
+ * watcher flight superseded by a manual `/compact`) and the host's typed-skip
+ * messages are silent no-ops: no warning, no retry, no capability block
+ * (R-SUMMODEL-009/022, ADR-0012).
+ */
+export function handleProactiveCompactError(session: SummariserSession, error: unknown): void {
+	if (isSilentProactiveError(error)) {
+		debugLog("proactive: background compaction ended silently (abort or host skip)");
+	} else {
+		debugLog(`proactive: background compaction failed (${error instanceof Error ? error.message : String(error)})`);
+	}
+	settleProactive(session);
 }
 
 export interface ProactiveDeps {
@@ -139,7 +164,7 @@ export async function handleTurnEnd(
 		ctx.compact({
 			background: true,
 			onComplete: () => settleProactive(session),
-			onError: () => settleProactive(session),
+			onError: (error: unknown) => handleProactiveCompactError(session, error),
 		});
 	} catch (error) {
 		// Proactive compaction is best-effort; a broken turn must not break the run.
@@ -180,6 +205,13 @@ export async function handleTurnStart(ctx: ExtensionContext, session: Summariser
 	const flight = session.flight;
 	if (!flight) return;
 	debugLog(`gate: awaiting flight ${flight.key}`);
-	await awaitFlight(flight, ctx.signal);
+	const outcome = await awaitFlightOutcome(flight, ctx.signal);
+	// An aborted flight must not stay populated: the owner may ignore its
+	// signal and never settle, which would otherwise stall later compactions
+	// (R-SUMMODEL-025, ADR-0008).
+	if (outcome.status === "aborted" && session.flight === flight) {
+		session.flight = undefined;
+		debugLog(`gate: cleared aborted flight ${flight.key}`);
+	}
 	debugLog(`gate: flight ${flight.key} settled`);
 }
