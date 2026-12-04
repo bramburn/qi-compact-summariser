@@ -220,7 +220,7 @@ describe("handleSessionBeforeCompact", () => {
 			createSummariserSession(),
 		);
 
-		expect(result).toBeUndefined();
+		expect(result).toEqual({ cancel: true });
 		expect(context.notifications).toEqual([]);
 		expect(compactMock).not.toHaveBeenCalled();
 	});
@@ -240,7 +240,7 @@ describe("handleSessionBeforeCompact", () => {
 			createSummariserSession(),
 		);
 
-		expect(result).toBeUndefined();
+		expect(result).toEqual({ cancel: true });
 		expect(context.notifications).toEqual([]);
 	});
 

@@ -21,9 +21,9 @@ import {
 } from "@bramburn/qi-coding-agent";
 import { debugLog } from "./debug.ts";
 import { planSummariser, type SummariserPlan, sameModel } from "./effective.ts";
-import { capabilityProviderName, classifyCompactionError } from "./errors.ts";
+import { capabilityProviderName, classifyCompactionError, isAbortError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
-import { awaitFlight, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
+import { awaitFlightOutcome, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
 import { settleProactive } from "./proactive.ts";
 import {
 	flattenTranscript,
@@ -49,6 +49,12 @@ export interface SummariserDeps {
 /** Shape the host accepts from a `session_before_compact` handler. */
 export interface CompactHookResult {
 	compaction?: CompactionResult;
+	/**
+	 * Terminate the host run instead of abstaining. qi maps this to
+	 * `Error("Compaction cancelled")`, which its catch classifies as an abort and
+	 * reports silently (`aborted: true, errorMessage: undefined`).
+	 */
+	cancel?: boolean;
 }
 
 type ResolvedAuth = Awaited<ReturnType<ModelRegistry["getApiKeyAndHeaders"]>>;
@@ -175,7 +181,10 @@ export async function handleSessionBeforeCompact(
 	session: SummariserSession,
 	deps: SummariserDeps = { compact: hostCompact },
 ): Promise<CompactHookResult | undefined> {
-	if (event.signal.aborted) return undefined;
+	if (event.signal.aborted) {
+		debugLog("abort: entry signal already aborted; cancelling host run");
+		return { cancel: true };
+	}
 
 	let plan: SummariserPlan;
 	try {
@@ -220,6 +229,10 @@ export async function handleSessionBeforeCompact(
 	if (plan.overridesHost) warnOverrideOnce(session, ctx, plan);
 
 	const settings: SummariserSettings = await loadSummariserSettings(ctx.cwd).catch(() => ({}));
+	if (event.signal.aborted) {
+		debugLog("abort: event signal fired while loading settings; cancelling host run");
+		return { cancel: true };
+	}
 
 	// --- session-model fallback (R-SUMMODEL-035, ADR-0011) ---
 	// After ADR-0010, returning `undefined` hands the request back to qi's
@@ -241,15 +254,27 @@ export async function handleSessionBeforeCompact(
 			: " Falling back to qi's built-in compaction.";
 
 	const recoverWithSession = async (): Promise<CompactHookResult | undefined> => {
-		if (!canFallback || !sessionModel || event.signal.aborted) return undefined;
+		if (event.signal.aborted) {
+			debugLog("abort: session-model fallback skipped (dead signal); cancelling host run");
+			return { cancel: true };
+		}
+		if (!canFallback || !sessionModel) return undefined;
 		let fallbackAuth: ResolvedAuth;
 		try {
 			fallbackAuth = await ctx.modelRegistry.getApiKeyAndHeaders(sessionModel);
 		} catch (error) {
+			if (event.signal.aborted || isAbortError(error)) {
+				debugLog("abort: session-model fallback auth cancelled; cancelling host run");
+				return { cancel: true };
+			}
 			debugLog(`hook: session-model fallback auth failed (${describeError(error)})`);
 			return undefined;
 		}
-		if (!fallbackAuth.ok || event.signal.aborted) return undefined;
+		if (event.signal.aborted) {
+			debugLog("abort: session-model fallback abandoned before call; cancelling host run");
+			return { cancel: true };
+		}
+		if (!fallbackAuth.ok) return undefined;
 		try {
 			const result = await deps.compact(
 				event.preparation,
@@ -266,10 +291,17 @@ export async function handleSessionBeforeCompact(
 				false,
 				settings.summaryMaxTokens,
 			);
-			if (event.signal.aborted) return undefined;
+			if (event.signal.aborted) {
+				debugLog("abort: session-model fallback finished after abort; cancelling host run");
+				return { cancel: true };
+			}
 			debugLog(`hook: session-model fallback succeeded with ${sessionRef}`);
-			return { compaction: result };
+			return result ? { compaction: result } : undefined;
 		} catch (error) {
+			if (event.signal.aborted || isAbortError(error) || classifyCompactionError(error) === "abort") {
+				debugLog("abort: session-model fallback cancelled; cancelling host run");
+				return { cancel: true };
+			}
 			debugLog(`hook: session-model fallback failed (${describeError(error)})`);
 			return undefined;
 		}
@@ -387,7 +419,10 @@ export async function handleSessionBeforeCompact(
 		if (active.ownerSignal?.aborted) {
 			debugLog(`hook: flight ${active.key} owner aborted; bounded grace`);
 			await dropDeadFlight(session);
-			if (event.signal.aborted) return undefined;
+			if (event.signal.aborted) {
+				debugLog("abort: event signal fired while dropping dead flight; cancelling host run");
+				return { cancel: true };
+			}
 			continue;
 		}
 
@@ -397,7 +432,10 @@ export async function handleSessionBeforeCompact(
 		if (active.key === key && key !== "default" && active.kind === kind) {
 			// Duplicate of the running compaction: reuse its result, never issue a
 			// second summarisation call.
-			if (event.signal.aborted) return undefined;
+			if (event.signal.aborted) {
+				debugLog("abort: duplicate signal already aborted; cancelling host run");
+				return { cancel: true };
+			}
 			if (!active.notifiedDuplicate) {
 				active.notifiedDuplicate = true;
 				ctx.ui.notify(
@@ -406,16 +444,35 @@ export async function handleSessionBeforeCompact(
 				);
 			}
 			debugLog(`hook: coalesced into flight ${active.key}`);
-			const shared = await awaitFlight(active, event.signal);
-			if (event.signal.aborted) return undefined;
-			return shared ? { compaction: shared } : undefined;
+			const outcome = await awaitFlightOutcome(active, event.signal);
+			if (event.signal.aborted) {
+				debugLog("abort: duplicate signal fired while awaiting flight; cancelling host run");
+				return { cancel: true };
+			}
+			if (outcome.status === "resolved") {
+				return outcome.result ? { compaction: outcome.result } : undefined;
+			}
+			if (outcome.status === "aborted") {
+				// The owner died, but this waiter's signal is still live: drop the
+				// dead flight and issue a fresh call rather than cancelling a
+				// compaction the host still wants (R-SUMMODEL-025).
+				debugLog(`hook: flight ${active.key} owner aborted; waiter retrying fresh`);
+				await dropDeadFlight(session);
+				continue;
+			}
+			// The owner failed; leave the caller to the host's own fallback, as
+			// before. A failure is not this waiter's cancellation.
+			return undefined;
 		}
 
 		// Different preparation (or different kind): serialise behind the current
 		// flight so two summarisation calls never run in parallel.
 		debugLog(`hook: serialising behind flight ${active.key}`);
-		await awaitFlight(active, event.signal);
-		if (event.signal.aborted) return undefined;
+		await awaitFlightOutcome(active, event.signal);
+		if (event.signal.aborted) {
+			debugLog("abort: waiting event signal fired while serialising; cancelling host run");
+			return { cancel: true };
+		}
 	}
 
 	// The flight promise always resolves, so coalesced waiters cannot leak an
@@ -436,9 +493,14 @@ export async function handleSessionBeforeCompact(
 	// The proactive turn gate may be waiting for the summariser call to start.
 	settleProactive(session);
 
-	const finish = (result: CompactionResult | undefined): CompactHookResult | undefined => {
-		resolveFlight(result);
-		return result ? { compaction: result } : undefined;
+	const finish = (outcome: CompactHookResult | undefined): CompactHookResult | undefined => {
+		resolveFlight(outcome?.compaction);
+		return outcome;
+	};
+	const cancel = (reason: string): CompactHookResult => {
+		debugLog(`abort: ${reason}; cancelling host run`);
+		resolveFlight(undefined);
+		return { cancel: true };
 	};
 
 	try {
@@ -455,7 +517,7 @@ export async function handleSessionBeforeCompact(
 			}
 			const recovered = await recoverWithSession();
 			debugLog(`flight ${key}: direct-route fallback ${recovered ? "resolved" : "empty"}`);
-			return finish(recovered?.compaction);
+			return finish(recovered);
 		}
 
 		// A ref blocked in an earlier compaction runs the silent session-model
@@ -463,7 +525,7 @@ export async function handleSessionBeforeCompact(
 		if (blockedAtEntry || !auth || !auth.ok) {
 			const recovered = await recoverWithSession();
 			debugLog(`flight ${key}: blocked-ref fallback ${recovered ? "resolved" : "empty"}`);
-			return finish(recovered?.compaction);
+			return finish(recovered);
 		}
 
 		const primaryAuth = auth;
@@ -490,14 +552,16 @@ export async function handleSessionBeforeCompact(
 				: result;
 		debugLog(`flight ${key}: resolved`);
 
-		if (event.signal.aborted) return finish(undefined);
-		if (!accepted) return finish((await recoverWithSession())?.compaction);
+		if (event.signal.aborted) return finish(cancel("adapter call resolved after abort"));
+		if (!accepted) return finish(await recoverWithSession());
 
-		return finish(accepted);
+		return finish({ compaction: accepted });
 	} catch (error) {
 		const errorClass = classifyCompactionError(error);
 		debugLog(`flight ${key}: rejected (${errorClass})`);
-		if (event.signal.aborted || errorClass === "abort") return finish(undefined);
+		if (event.signal.aborted || errorClass === "abort" || isAbortError(error)) {
+			return finish(cancel("adapter call rejected as an abort"));
+		}
 
 		const errorMessage = error instanceof Error ? error.message : String(error);
 
@@ -512,7 +576,7 @@ export async function handleSessionBeforeCompact(
 					"warning",
 				);
 			}
-			return finish((await recoverWithSession())?.compaction);
+			return finish(await recoverWithSession());
 		}
 
 		if (errorClass === "capability") {
@@ -542,7 +606,7 @@ export async function handleSessionBeforeCompact(
 					"warning",
 				);
 			}
-			return finish((await recoverWithSession())?.compaction);
+			return finish(await recoverWithSession());
 		}
 
 		if (errorClass === "billing") {
@@ -550,7 +614,7 @@ export async function handleSessionBeforeCompact(
 				`Compaction summariser ${ref} has insufficient credits (${describeError(error)}).${fallbackNote} Top up the account or pick another model.`,
 				"warning",
 			);
-			return finish((await recoverWithSession())?.compaction);
+			return finish(await recoverWithSession());
 		}
 
 		if (errorClass === "request") {
@@ -558,7 +622,7 @@ export async function handleSessionBeforeCompact(
 				`Compaction summariser ${ref} rejected the request as malformed (${describeError(error)}). This indicates an adapter or provider compatibility problem.${fallbackNote}`,
 				"warning",
 			);
-			return finish((await recoverWithSession())?.compaction);
+			return finish(await recoverWithSession());
 		}
 
 		ctx.ui.notify(
@@ -567,7 +631,7 @@ export async function handleSessionBeforeCompact(
 				: `Compaction with ${ref} failed: ${describeError(error)}.${fallbackNote}`,
 			"warning",
 		);
-		return finish((await recoverWithSession())?.compaction);
+		return finish(await recoverWithSession());
 	} finally {
 		if (session.flight === flight) {
 			session.flight = undefined;
