@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.9.2] - 2026-12-07
+
+### Fixed
+
+- A superseded compaction no longer surfaces as `Warning: Compaction failed:
+ Summarization failed: The operation was aborted.` On every abort it observes
+ (entry, adapter call, session-model fallback, dead-flight wait, coalesced
+ wait), the extension now returns `{ cancel: true }`. qi maps that to
+ `Compaction cancelled` and reports it silently instead of re-running its own
+ summary with an already-aborted signal (R-SUMMODEL-009, ADR-0012).
+- Abort detection now walks wrapped and cause-chained errors, so a fetch
+ `AbortError` inside a provider error is classified as a cancellation rather
+ than a transient/other failure.
+- Coalesced flights distinguish owner aborts from failures: a live waiter drops
+ a dead owner flight and issues a fresh call, while only the waiter's own abort
+ cancels. Proactive `ctx.compact` errors are silent for aborts and the host's
+ typed-skip messages, and an aborted watcher flight no longer stays populated.
+
+**Known limitation:** when the extension abstains entirely (a healthy
+non-adapter qi `compactionModel`, per ADR-0010), the host still owns compaction
+and a superseded host-owned run can surface the host's own misclassified-abort
+warning. That residual is a qi-core bug and is not fixable from this extension.
+
 ## [0.9.1] - 2026-12-06
 
 ### Fixed

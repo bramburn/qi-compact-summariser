@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	DEFAULT_THRESHOLD,
+	handleProactiveCompactError,
 	handleTurnEnd,
 	handleTurnStart,
 	type ProactiveDeps,
@@ -189,6 +190,34 @@ describe("handleTurnEnd", () => {
 	});
 });
 
+describe("handleProactiveCompactError", () => {
+	function pendingSession() {
+		const session = createSummariserSession();
+		session.proactiveWait = { promise: Promise.resolve(), resolve: () => {} };
+		return session;
+	}
+
+	it.each([
+		new DOMException("This operation was aborted", "AbortError"),
+		new Error("Summarization failed: The operation was aborted."),
+		new Error("Compaction cancelled"),
+		new Error("Nothing to compact"),
+		new Error("Already compacted"),
+		new Error("nothing to summarize"),
+		new Error("no valid cut point"),
+	])("settles silently for %s", (error) => {
+		const session = pendingSession();
+		handleProactiveCompactError(session, error);
+		expect(session.proactiveWait).toBeUndefined();
+	});
+
+	it("settles a genuine failure without throwing or notifying", () => {
+		const session = pendingSession();
+		handleProactiveCompactError(session, new Error("error code: 504"));
+		expect(session.proactiveWait).toBeUndefined();
+	});
+});
+
 describe("handleTurnStart gate", () => {
 	function flightOf(promise: Promise<undefined>, ownerSignal?: AbortSignal) {
 		return { key: "k", startedAt: 0, notifiedDuplicate: false, promise, ownerSignal };
@@ -225,6 +254,8 @@ describe("handleTurnStart gate", () => {
 		const gate = handleTurnStart(h.ctx, h.session);
 		controller.abort();
 		await expect(gate).resolves.toBeUndefined();
+		// An aborted flight must not stay populated and poison later compactions.
+		expect(h.session.flight).toBeUndefined();
 	});
 
 	it("waits for a pending proactive request to reach the flight", async () => {

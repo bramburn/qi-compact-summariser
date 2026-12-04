@@ -319,7 +319,7 @@ describe("ScaleDown response validation", () => {
 			context.ctx,
 			createSummariserSession(),
 		);
-		expect(result).toBeUndefined();
+		expect(result).toEqual({ cancel: true });
 		expect(context.notifications).toHaveLength(0);
 	});
 
@@ -441,7 +441,7 @@ describe("ScaleDown error mapping", () => {
 			context.ctx,
 			createSummariserSession(),
 		);
-		expect(result).toBeUndefined();
+		expect(result).toEqual({ cancel: true });
 		expect(compactMock).toHaveBeenCalledTimes(1);
 		expect(context.notifications).toHaveLength(0);
 	});

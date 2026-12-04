@@ -17,7 +17,7 @@
 
 export type CompactionErrorClass = "abort" | "transient" | "capability" | "billing" | "request" | "length" | "other";
 
-const ABORT = /\bAbortError\b|operation was aborted|was aborted|aborted\b/i;
+const ABORT = /\bAbortError\b|operation was aborted|request was aborted|was aborted|aborted\b|compaction cancelled/i;
 const CAPABILITY = /\b4\d\d\b[^\n]*tool (calls|messages)|tool (calls|messages)[^\n]*not supported/i;
 const BILLING = /\b402\b|insufficient (?:credit|credits|balance|quota)|payment required/i;
 const REQUEST = /\b422\b|invalid request body|malformed (?:request|body)|no input text/i;
@@ -29,9 +29,32 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
 
+/**
+ * Total abort detection over wrapped and cause-chained errors.
+ *
+ * Fetch/undici aborts surface as `DOMException` with `name === "AbortError"`,
+ * as a plain `Error("Summarization failed: The operation was aborted.")`, or
+ * wrapped around either in `cause`. Abort is a cancellation, not a provider
+ * failure, so detection must walk the chain and terminate on cycles.
+ */
+export function isAbortError(error: unknown): boolean {
+	const seen = new Set<unknown>();
+	let current: unknown = error;
+	while (current instanceof Error && !seen.has(current)) {
+		seen.add(current);
+		if (current.name === "AbortError" || current.name === "CompactionAbortedError") return true;
+		const code = (current as { code?: unknown }).code;
+		if (code === "aborted" || code === "ABORT_ERR") return true;
+		if (ABORT.test(current.message)) return true;
+		current = (current as { cause?: unknown }).cause;
+	}
+	return typeof current === "string" && ABORT.test(current);
+}
+
 export function classifyCompactionError(error: unknown): CompactionErrorClass {
 	const text = errorText(error);
-	if (ABORT.test(text)) return "abort";
+	// Abort wins over transient/capability matching when both could apply.
+	if (isAbortError(error) || ABORT.test(text)) return "abort";
 	if (CAPABILITY.test(text)) return "capability";
 	if (BILLING.test(text)) return "billing";
 	if (REQUEST.test(text)) return "request";

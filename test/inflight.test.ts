@@ -1,6 +1,13 @@
 import type { CompactionResult } from "@bramburn/qi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { awaitFlight, dropDeadFlight, flightKey, flightKind, isTransientProviderError } from "../src/inflight.ts";
+import {
+	awaitFlight,
+	awaitFlightOutcome,
+	dropDeadFlight,
+	flightKey,
+	flightKind,
+	isTransientProviderError,
+} from "../src/inflight.ts";
 
 function preparation(overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
@@ -124,6 +131,55 @@ describe("awaitFlight", () => {
 	it("resolves undefined on a rejected flight", async () => {
 		const flight = flightOf(Promise.reject(new Error("nope")) as Promise<CompactionResult | undefined>);
 		await expect(awaitFlight(flight)).resolves.toBeUndefined();
+	});
+});
+
+describe("awaitFlightOutcome", () => {
+	const result = (summary: string) => ({ summary, firstKeptEntryId: "e", tokensBefore: 1 }) as CompactionResult;
+
+	function flightOf(promise: Promise<CompactionResult | undefined>, ownerSignal?: AbortSignal) {
+		return { key: "k", startedAt: 0, notifiedDuplicate: false, ownerSignal, promise };
+	}
+
+	it("reports a resolved flight with its result", async () => {
+		const flight = flightOf(Promise.resolve(result("done")));
+		await expect(awaitFlightOutcome(flight)).resolves.toEqual({ status: "resolved", result: result("done") });
+	});
+
+	it("reports a resolved flight with no result", async () => {
+		const flight = flightOf(Promise.resolve(undefined));
+		await expect(awaitFlightOutcome(flight)).resolves.toEqual({ status: "resolved", result: undefined });
+	});
+
+	it("reports an owner abort", async () => {
+		const controller = new AbortController();
+		const flight = flightOf(new Promise<CompactionResult | undefined>(() => {}), controller.signal);
+		const waiting = awaitFlightOutcome(flight);
+		controller.abort();
+		await expect(waiting).resolves.toEqual({ status: "aborted" });
+	});
+
+	it("reports a waiter abort", async () => {
+		const controller = new AbortController();
+		const flight = flightOf(new Promise<CompactionResult | undefined>(() => {}));
+		const waiting = awaitFlightOutcome(flight, controller.signal);
+		controller.abort();
+		await expect(waiting).resolves.toEqual({ status: "aborted" });
+	});
+
+	it("maps an abort-shaped rejection to aborted", async () => {
+		const flight = flightOf(
+			Promise.reject(new Error("Summarization failed: The operation was aborted.")) as Promise<
+				CompactionResult | undefined
+			>,
+		);
+		await expect(awaitFlightOutcome(flight)).resolves.toEqual({ status: "aborted" });
+	});
+
+	it("reports other rejections as failures", async () => {
+		const error = new Error("error code: 504");
+		const flight = flightOf(Promise.reject(error) as Promise<CompactionResult | undefined>);
+		await expect(awaitFlightOutcome(flight)).resolves.toEqual({ status: "failed", error });
 	});
 });
 

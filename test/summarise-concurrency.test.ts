@@ -214,7 +214,7 @@ describe("single-flight compaction", () => {
 		expect(compactMock).toHaveBeenCalledTimes(2);
 	});
 
-	it("returns silently for a duplicate whose signal is already aborted", async () => {
+	it("cancels the host run for a duplicate whose signal is already aborted", async () => {
 		await saveSelection(summariserModel.provider, summariserModel.id);
 		const { context } = setup();
 		const flight = deferred<CompactionResult>();
@@ -233,7 +233,7 @@ describe("single-flight compaction", () => {
 			session,
 		);
 
-		expect(duplicate).toBeUndefined();
+		expect(duplicate).toEqual({ cancel: true });
 		expect(context.notifications).toEqual([]);
 		expect(compactMock).toHaveBeenCalledTimes(1);
 
@@ -277,20 +277,17 @@ describe("single-flight compaction", () => {
 		await vi.waitFor(() => expect(context.notifications.filter((n) => n.type === "info")).toHaveLength(1));
 
 		// The host aborts the owner's compaction, but the owner's promise never
-		// settles (the host ignored its own signal). The waiter must not hang.
-		controller.abort();
-		await expect(waiter).resolves.toBeUndefined();
-		expect(context.notifications.filter((n) => n.type === "warning")).toEqual([]);
-
-		// The dead flight must not poison the next /compact: a fresh host call runs.
+		// settles (the host ignored its own signal). The waiter's signal is live,
+		// so it must drop the corpse and issue a fresh call, not cancel.
 		compactMock.mockResolvedValueOnce(fakeCompactionResult("fresh"));
-		const fresh = await handleSessionBeforeCompact(fakeCompactEvent({ preparation }), context.ctx, session);
-		expect(fresh?.compaction?.summary).toBe("fresh");
+		controller.abort();
+		await expect(waiter).resolves.toEqual({ compaction: fakeCompactionResult("fresh") });
+		expect(context.notifications.filter((n) => n.type === "warning")).toEqual([]);
 		expect(compactMock).toHaveBeenCalledTimes(2);
 
 		// The dead owner settling later must not clobber the newer state.
 		ownerFlight.resolve(fakeCompactionResult("owner"));
-		await owner;
+		await expect(owner).resolves.toEqual({ cancel: true });
 	});
 
 	it("never leaves a flight behind when pre-call code throws (R2)", async () => {

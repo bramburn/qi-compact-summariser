@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capabilityProviderName, classifyCompactionError } from "../src/errors.ts";
+import { capabilityProviderName, classifyCompactionError, isAbortError } from "../src/errors.ts";
 
 const SCALEDOWN_400 =
 	'400: {"message":"Tool calls and tool messages are not supported","code":400, "metadata":{"provider_name":"ScaleDown"}}';
@@ -32,6 +32,54 @@ describe("classifyCompactionError", () => {
 	it("checks abort before transient and capability before other", () => {
 		// Contains both an abort marker and a gateway code: abort wins, silently.
 		expect(classifyCompactionError(new Error("504 after the operation was aborted"))).toBe("abort");
+	});
+});
+
+describe("isAbortError", () => {
+	it("detects the wrapped host message", () => {
+		expect(isAbortError(new Error("Summarization failed: The operation was aborted."))).toBe(true);
+	});
+
+	it("detects a DOMException AbortError", () => {
+		expect(isAbortError(new DOMException("This operation was aborted", "AbortError"))).toBe(true);
+	});
+
+	it("detects abort codes", () => {
+		const error = Object.assign(new Error("cancelled"), { code: "ABORT_ERR" });
+		expect(isAbortError(error)).toBe(true);
+	});
+
+	it("walks the cause chain", () => {
+		const cause = new DOMException("This operation was aborted", "AbortError");
+		const wrapped = new Error("Summarization failed: outer", { cause });
+		expect(isAbortError(wrapped)).toBe(true);
+	});
+
+	it("terminates on a cause cycle", () => {
+		const first = new Error("first");
+		const second = new Error("second", { cause: first });
+		(first as Error & { cause?: unknown }).cause = second;
+		expect(isAbortError(first)).toBe(false);
+	});
+
+	it("detects abort strings", () => {
+		expect(isAbortError("The operation was aborted.")).toBe(true);
+	});
+
+	it.each([
+		"error code: 504",
+		"400 Bad Request",
+		"generation hit the token cap and the summary is incomplete",
+		"invalid api key (401)",
+	])("does not treat %s as an abort", (error) => {
+		expect(isAbortError(new Error(error))).toBe(false);
+	});
+
+	it("classifies cause-chained aborts through the taxonomy", () => {
+		const wrapped = new Error("Summarization failed: outer", {
+			cause: Object.assign(new Error("socket closed"), { code: "aborted" }),
+		});
+		expect(classifyCompactionError(wrapped)).toBe("abort");
 	});
 });
 
