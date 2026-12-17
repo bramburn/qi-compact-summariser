@@ -90,9 +90,9 @@ describe("scaleDownRoute", () => {
 });
 
 describe("resolveScaleDownBudget", () => {
-	it("clamps the direct route to 1000 even when the registry advertises more", () => {
-		expect(SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS).toBe(1000);
-		expect(resolveScaleDownBudget({ ...direct, maxTokens: 8192 })).toBe(1000);
+	it("clamps the direct route to the documented 4000 maximum", () => {
+		expect(SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS).toBe(4000);
+		expect(resolveScaleDownBudget({ ...direct, maxTokens: 8192 })).toBe(4000);
 		expect(resolveScaleDownBudget({ ...direct, maxTokens: 400 })).toBe(400);
 	});
 
@@ -101,9 +101,9 @@ describe("resolveScaleDownBudget", () => {
 		expect(resolveScaleDownBudget({ ...gateway, maxTokens: 16384 })).toBe(16384);
 	});
 
-	it("falls back to 1000 when no budget is advertised", () => {
-		expect(resolveScaleDownBudget({ ...direct, maxTokens: 0 })).toBe(1000);
-		expect(resolveScaleDownBudget({ ...gateway, maxTokens: undefined })).toBe(1000);
+	it("falls back to 4000 when no budget is advertised", () => {
+		expect(resolveScaleDownBudget({ ...direct, maxTokens: 0 })).toBe(4000);
+		expect(resolveScaleDownBudget({ ...gateway, maxTokens: undefined })).toBe(4000);
 	});
 });
 

@@ -21,6 +21,7 @@ import { classifyCompactionError, isAbortError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlightOutcome } from "./inflight.ts";
 import { isUnsupportedScaleDownDirect } from "./providers/scaledown.ts";
+import { resolveScaleDownApiKey, resolveScaleDownDirectMode } from "./scaledown-direct.ts";
 import type { SummariserSession } from "./session.ts";
 
 export const DEFAULT_THRESHOLD = 0.75;
@@ -142,8 +143,12 @@ export async function handleTurnEnd(
 			hostRef: deps.readHostCompactionModel(ctx),
 		});
 		if (plan.kind !== "use") return;
-		// The direct route cannot stream on qi, so never trigger compaction for it.
-		if (isUnsupportedScaleDownDirect(plan.model)) return;
+		// The direct route cannot stream on qi. It is usable only when this
+		// extension's non-streaming transport is active (ADR-0013).
+		if (isUnsupportedScaleDownDirect(plan.model)) {
+			const directKey = await resolveScaleDownApiKey(ctx.modelRegistry, plan.model);
+			if (resolveScaleDownDirectMode(plan.model, directKey) !== "direct") return;
+		}
 
 		const ref = `${plan.provider}/${plan.modelId}`;
 		if (session.capabilityBlockedRefs.has(ref)) return;

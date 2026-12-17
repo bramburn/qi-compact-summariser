@@ -815,3 +815,172 @@ Acceptance criteria:
  are silent, and an aborted watcher flight does not remain in `session.flight`.
 
 Source: ADR-0012, R-SUMMODEL-009, R-SUMMODEL-025.
+
+## R-SUMMODEL-037: Consume the direct ScaleDown route through a non-streaming transport
+
+Priority: must
+
+Statement: The extension performs ScaleDown's direct `summarize` request itself
+through the `streamFn` argument of qi's `compact()`, because ScaleDown rejects
+streaming and qi always streams. The request is
+`POST https://api.scaledown.ai/v1/chat/completions` with `stream` absent,
+`max_tokens` clamped to `[1, 4000]`, and auth from `SCALEDOWN_API_KEY` (or
+`QI_SCALEDOWN_API_KEY`). No `temperature`, `top_p`, `document`, or
+`document_mime_type` is sent. The synthesized assistant message maps the inner
+envelope `finish_reason` to `stopReason`, so a `length` result still reaches the
+host's truncation guard.
+
+Acceptance criteria:
+
+- AC1: The transport is reachable only through the extension; the host still
+ owns chunking, folding, split-and-retry, truncation, and persistence.
+- AC2: A transport response with `finish_reason: "length"` yields
+ `stopReason: "length"` even when the outer reason is `"stop"`.
+- AC3: A client timeout is reported as a `504`-class failure, never as an abort.
+- AC4: `@bramburn/qi-ai` remains a type-only import; no runtime dependency is
+ added.
+
+Source: ADR-0013.
+
+## R-SUMMODEL-038: Send exactly one user message per host chunk
+
+Priority: must
+
+Statement: Within one host chunk, every system, user, assistant, tool-call, and
+tool-result message is joined into one text block and sent as exactly one
+`user` message (plus the host system prompt as `system`). Tool roles are never
+sent as `tool`/`toolResult`. This is required because ScaleDown uses only the
+last user message as its `input` and silently drops earlier ones.
+
+Acceptance criteria:
+
+- AC1: A five-message chunk produces one `user` message containing every
+ message's text, and no tool role appears in the request.
+- AC2: The wire body contains no `stream`, `temperature`, `top_p`, `document`,
+ or `document_mime_type` key.
+- AC3: `max_tokens` is 4000 when the caller asks for more than 4000.
+
+Source: ADR-0013 (X2 probe).
+
+## R-SUMMODEL-039: Prefer the direct route when a ScaleDown key resolves
+
+Priority: must
+
+Statement: For an effective ScaleDown model, direct mode is ON when a key
+resolves from `SCALEDOWN_API_KEY`, `QI_SCALEDOWN_API_KEY`, or the registry's
+auth for a direct ScaleDown model, unless `QI_SCALEDOWN_DIRECT` is `0`,
+`false`, `no`, or `off`. Direct mode overrides a gateway-shaped ref. With no key
+or with the opt-out, the pre-ADR-0013 behaviour is preserved byte-for-byte:
+the direct ref is blocked, `/compact-model` refuses it, and compaction recovers
+with the session model.
+
+Acceptance criteria:
+
+- AC1: Non-ScaleDown models and keyless ScaleDown models report `off`.
+- AC2: `QI_SCALEDOWN_DIRECT=off` restores the ADR-0011 blocked path, including
+ the one-time selection refusal and status warning.
+- AC3: A gateway ref with a resolving key uses the direct route and names it in
+ status.
+
+Source: ADR-0013.
+
+## R-SUMMODEL-040: Advertise and enforce the documented 4000-token hard maximum
+
+Priority: must
+
+Statement: The direct and gateway budgets are 4000, the documented default and
+maximum. The adapter never raises the registry's value and lowers anything above
+4000. An inner `finish_reason: "length"` is never persisted and produces one
+warning naming the 4000-token maximum, the advertised budget, and the fact that
+no setting can raise it (with ScaleDown's contact for a higher limit).
+
+Acceptance criteria:
+
+- AC1: `resolveScaleDownBudget` returns 4000 for a direct model advertising
+ 8192, and 4000 when no budget is advertised.
+- AC2: The inner-length warning says "documented 4000-token output maximum"
+ and does not claim a 1000-token cap.
+- AC3: Picker display and `summaryBudget` show 4000.
+
+Source: ADR-0013, ADR-0009 addendum 3.
+
+## R-SUMMODEL-041: Bound retries with a descending chunk ladder
+
+Priority: must
+
+Statement: A transient ScaleDown failure retries at the same chunk target, then
+halves it, then uses the configured floor. The default ladder is
+`[48000, 24000, 16000]`; `QI_SCALEDOWN_CHUNK_TOKENS` sets the start and
+`QI_SCALEDOWN_CHUNK_FLOOR` the floor (clamped to `[4000, 48000]`). Each attempt
+re-shapes the preparation and the model window from the original event, never
+from a mutated copy. Non-transient errors stop the ladder immediately.
+
+Acceptance criteria:
+
+- AC1: `resolveChunkLadder(48000, 16000)` is `[48000, 24000, 16000]`; a ladder
+ at or below the floor is a single rung; duplicates are removed.
+- AC2: A 504 on all rungs calls `compact()` three times and then runs the
+ session-model fallback once.
+- AC3: A 429 retries the same rung once, then moves to the next rung.
+
+Source: ADR-0013.
+
+## R-SUMMODEL-042: Emit one concrete failure warning after ladder exhaustion
+
+Priority: must
+
+Statement: Only after every rung fails does the extension warn once. The warning
+names each chunk target in order, each attempt's latency, the last error, the
+host chunk budget and approximate request count, the route, and the
+session-model fallback outcome. It also keeps ADR-0011's unsticking recipe when
+the session has no persisted summary.
+
+Acceptance criteria:
+
+- AC1: The warning contains the target sequence (for example
+ `48000 -> 24000 -> 16000`) and the span (`3 messages / 180000 tokens`).
+- AC2: The warning names the route and the session-model fallback ref.
+- AC3: No warning is emitted for a success or an abort.
+
+Source: ADR-0013, ADR-0011.
+
+## R-SUMMODEL-043: Report and probe the direct route from `/compact-model`
+
+Priority: must
+
+Statement: `/compact-model status` prints the direct route, the model id, the
+chunk target, the per-request timeout, the 4000 hard cap, and the auth variable
+when direct mode is active. `/compact-model test` performs the free
+`GET /v1/models` check, then one tiny non-streaming `summarize` probe, and
+reports status, latency, input tokens, whether the envelope parsed, and whether
+the requested structure survived. Neither command persists anything.
+
+Acceptance criteria:
+
+- AC1: Status contains `ScaleDown route: direct`, `model summarize-1`, and
+ `output cap 4000`.
+- AC2: The test issues exactly two requests (models then chat) and mentions
+ `envelope parsed` and whether the structured format was preserved.
+- AC3: A non-ScaleDown model's existing test path is unchanged.
+
+Source: ADR-0013.
+
+## R-SUMMODEL-044: Warn that the gateway can silently drop earlier segments
+
+Priority: must
+
+Statement: When a gateway ScaleDown ref is effective and direct mode is off,
+`/compact-model status` warns that ScaleDown reads only the last user message
+and that earlier host segments can be dropped, and names `SCALEDOWN_API_KEY` as
+the lossless remedy. Selecting any ScaleDown ref with direct mode active states
+that the direct route works only through this extension's non-streaming adapter,
+because qi's built-in compaction does not run it.
+
+Acceptance criteria:
+
+- AC1: The gateway warning appears in status and disappears when direct mode is
+ active.
+- AC2: The selection confirmation names the adapter's exclusivity.
+- AC3: The direct ref can be persisted when direct mode is active.
+
+Source: ADR-0013.

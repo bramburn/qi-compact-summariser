@@ -26,19 +26,28 @@ import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlightOutcome, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
 import { settleProactive } from "./proactive.ts";
 import {
-	flattenTranscript,
+	hostChunkBudget,
 	isScaleDownStreamingRejection,
 	isScaleDownSummariser,
+	resolveChunkFloor,
+	resolveChunkLadder,
 	resolveScaleDownBudget,
 	type ScaleDownRoute,
 	scaleDownRoute,
 	shapeGatewayPreparation,
-	shapePreparationForPlainText,
 	shapeScaleDownGatewayModel,
 	shapeScaleDownModel,
 	unwrapScaleDownSummary,
 } from "./providers/scaledown.ts";
 import { parseModelRef } from "./resolve.ts";
+import {
+	createScaleDownDirectStreamFn,
+	createScaleDownDirectTransport,
+	resolveScaleDownApiKey,
+	resolveScaleDownDirectMode,
+	resolveScaleDownModelId,
+	SCALEDOWN_API_BASE,
+} from "./scaledown-direct.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -105,7 +114,7 @@ function acceptScaleDownResult(
 	if (unwrapped.truncated) {
 		const base =
 			route === "direct"
-				? `ScaleDown summary hit the 1000-token direct-API cap and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction. A higher limit is available from ScaleDown (neal@scaledown.ai), or select the OpenRouter route via /compact-model.`
+				? `ScaleDown summary hit the documented 4000-token output maximum (advertised ${budget} tokens) and is incomplete; it was NOT persisted. No setting can raise this cap: request a higher limit from ScaleDown (neal@scaledown.ai), or pick a model with a larger output budget. Falling back to qi's built-in compaction.`
 				: `ScaleDown summary hit this route's output cap (advertised ${budget} tokens; the upstream may cap lower) and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction.`;
 		const warning = span ? `${base} The failed request covered ${span.span}.${span.recovery}` : base;
 		ctx.ui.notify(warning, "warning");
@@ -314,8 +323,30 @@ export async function handleSessionBeforeCompact(
 	const blockedAtEntry = session.capabilityBlockedRefs.has(ref);
 	if (blockedAtEntry) debugLog(`hook: ${ref} is capability-blocked; session-model fallback only`);
 
+	// --- provider adapter (R-SUMMODEL-026..029, R-SUMMODEL-034, ADR-0009/0011/0013) ---
+	// ScaleDown accepts only system + plain user messages. Flattening is request
+	// formatting, not summarisation logic: the host still performs the call and
+	// owns chunking, file-op tracking, and persistence.
+	const scaleDown = isScaleDownSummariser({
+		id: modelId,
+		provider,
+		baseUrl: model.baseUrl,
+		maxTokens: model.maxTokens,
+	});
+
+	// ADR-0013 WP-1: when a ScaleDown key resolves, the direct non-streaming
+	// route is preferred over the OpenRouter gateway, even if the effective ref
+	// is the gateway model. This is what actually stops the 504. Resolve it
+	// before host auth so SCALEDOWN_API_KEY alone is sufficient.
+	const directApiKey =
+		scaleDown && !blockedAtEntry ? await resolveScaleDownApiKey(ctx.modelRegistry, model) : undefined;
+	const directEnabled =
+		scaleDown &&
+		!blockedAtEntry &&
+		resolveScaleDownDirectMode({ id: modelId, provider, baseUrl: model.baseUrl }, directApiKey) === "direct";
+
 	let auth: ResolvedAuth | undefined;
-	if (!blockedAtEntry) {
+	if (!blockedAtEntry && !directEnabled) {
 		try {
 			auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		} catch (error) {
@@ -334,16 +365,6 @@ export async function handleSessionBeforeCompact(
 		}
 	}
 
-	// --- provider adapter (R-SUMMODEL-026..029, R-SUMMODEL-034, ADR-0009/0011) ---
-	// ScaleDown accepts only system + plain user messages. Flattening is request
-	// formatting, not summarisation logic: the host still performs the call and
-	// owns chunking, file-op tracking, and persistence.
-	const scaleDown = isScaleDownSummariser({
-		id: modelId,
-		provider,
-		baseUrl: model.baseUrl,
-		maxTokens: model.maxTokens,
-	});
 	let callPreparation = event.preparation;
 	let callModel = model;
 	let callThinking: Parameters<typeof hostCompact>[6] = settings.summaryThinking ?? "off";
@@ -357,45 +378,43 @@ export async function handleSessionBeforeCompact(
 		callModel = shapeScaleDownModel(model);
 		callThinking = "off";
 		callSummaryMaxTokens = Math.min(settings.summaryMaxTokens ?? scaleDownBudget, scaleDownBudget);
-		if (scaleDownRouteKind === "gateway") {
-			// Gateway responses are plain text (W-39), so the host's chunker and
-			// outer truncation guard are enough: keep message boundaries, segment
-			// oversized messages, and let qi map-reduce ~48k-token chunks instead
-			// of sending one giant request (ADR-0011).
-			const gateway = shapeGatewayPreparation(event.preparation, model);
-			if (gateway.empty) {
-				debugLog(`hook: ${ref} gateway flatten produced no messages; abstaining`);
-				return undefined;
-			}
-			callPreparation = gateway.preparation;
-			callModel = shapeScaleDownGatewayModel(callModel);
-			gatewayChunkTokens = gateway.chunkTokens;
-			debugLog(
-				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gateway.preparation.messagesToSummarize.length} chunkTokens=${gatewayChunkTokens}`,
-			);
-		} else {
-			const flattened = flattenTranscript([
-				...event.preparation.messagesToSummarize,
-				...event.preparation.turnPrefixMessages,
-			]);
-			if (flattened.trim().length === 0) {
-				debugLog(`hook: ${ref} flatten produced no text; abstaining`);
-				return undefined;
-			}
-			callPreparation = shapePreparationForPlainText(event.preparation, flattened);
-			debugLog(`hook: scaledown route=direct budget=${scaleDownBudget}`);
+		if (directEnabled) {
+			scaleDownRouteKind = "direct";
+			callModel = { ...callModel, baseUrl: `${SCALEDOWN_API_BASE}/v1` };
 		}
+
+		// Both routes keep per-message boundaries so the host's chunker and
+		// split-and-retry apply (ADR-0011, ADR-0013 WP-2). The direct transport
+		// re-joins each chunk into exactly one user message.
+		const gateway = shapeGatewayPreparation(event.preparation, model);
+		if (gateway.empty) {
+			debugLog(`hook: ${ref} flatten produced no messages; abstaining`);
+			return undefined;
+		}
+		callPreparation = gateway.preparation;
+		callModel = shapeScaleDownGatewayModel(callModel);
+		gatewayChunkTokens = gateway.chunkTokens;
+		debugLog(
+			`hook: scaledown route=${scaleDownRouteKind} direct=${directEnabled} budget=${scaleDownBudget} messages=${gateway.preparation.messagesToSummarize.length} chunkTokens=${gatewayChunkTokens}`,
+		);
 	}
 
-	// Span diagnostics (ADR-0011, W-42): tell the user how large the failed
-	// request was, why the gateway chunks it, and how to unstick a session that
-	// has never persisted a summary (failed compactions never shrink the span).
+	// Span diagnostics (ADR-0011 W-42, ADR-0013 WP-3): the span is not one HTTP
+	// request. Name the route and show the host chunk budget so the arithmetic
+	// explains how many sequential requests a failure actually involved.
 	const spanMessages =
 		(event.preparation.messagesToSummarize?.length ?? 0) + (event.preparation.turnPrefixMessages?.length ?? 0);
+	const spanTokens = event.preparation.tokensBefore ?? 0;
+	const shapedWindow = typeof callModel.contextWindow === "number" ? callModel.contextWindow : 128_000;
+	const chunkBudget = scaleDown ? hostChunkBudget(shapedWindow) : undefined;
+	const chunkCount = chunkBudget ? Math.max(1, Math.ceil(spanTokens / chunkBudget)) : undefined;
+	const routeName = scaleDownRouteKind === "direct" ? "direct api.scaledown.ai" : "gateway openrouter";
 	const span: SpanContext = {
-		span: `${spanMessages} messages / ${event.preparation.tokensBefore ?? 0} tokens${
-			gatewayChunkTokens !== undefined ? `, gateway chunks at ${gatewayChunkTokens} tokens` : ""
-		}`,
+		span: `${spanMessages} messages / ${spanTokens} tokens${
+			chunkBudget !== undefined
+				? ` (host chunk budget ${chunkBudget} at the ${gatewayChunkTokens ?? chunkBudget} target => ~${chunkCount} sequential requests)`
+				: ""
+		}${scaleDown ? `. Route: ${routeName}` : ""}`,
 		recovery: event.preparation.previousSummary
 			? ""
 			: " This session has no persisted summary yet, so the span cannot shrink until one compaction succeeds: run /compact once with a large-context non-ScaleDown model, then switch back to ScaleDown.",
@@ -504,14 +523,15 @@ export async function handleSessionBeforeCompact(
 	};
 
 	try {
-		// The direct route cannot work on a streaming host (W-40): block it and
-		// recover with the session model without spending a doomed HTTP request.
-		if (scaleDown && scaleDownRouteKind === "direct") {
+		// The direct route cannot work on a streaming host (W-40) unless this
+		// extension injects its non-streaming transport. Blocking only happens when
+		// the direct adapter is not active, preserving ADR-0011 §2 byte-for-byte.
+		if (scaleDown && scaleDownRouteKind === "direct" && !directEnabled) {
 			session.capabilityBlockedRefs.add(ref);
 			if (!session.warnedCapability) {
 				session.warnedCapability = true;
 				ctx.ui.notify(
-					`ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here.${fallbackNote} Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
+					`ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here.${fallbackNote} Set SCALEDOWN_API_KEY and enable the direct adapter (QI_SCALEDOWN_DIRECT), use the OpenRouter route (openrouter/scaledown/summarize), or pick another model.`,
 					"warning",
 				);
 			}
@@ -522,28 +542,105 @@ export async function handleSessionBeforeCompact(
 
 		// A ref blocked in an earlier compaction runs the silent session-model
 		// fallback; no duplicate banner (R-SUMMODEL-035 AC3).
-		if (blockedAtEntry || !auth || !auth.ok) {
+		if (blockedAtEntry || (!directEnabled && (!auth || !auth.ok))) {
 			const recovered = await recoverWithSession();
 			debugLog(`flight ${key}: blocked-ref fallback ${recovered ? "resolved" : "empty"}`);
 			return finish(recovered);
 		}
 
-		const primaryAuth = auth;
-		const result = await deps.compact(
-			callPreparation,
-			callModel,
-			primaryAuth.apiKey,
-			sanitizeHeaders(primaryAuth.headers),
-			event.customInstructions,
-			event.signal,
-			callThinking,
-			undefined, // streamFn: use the host default
-			primaryAuth.env,
-			undefined, // retry: use the host default policy
-			undefined, // callbacks
-			false, // replayPrefix: not resolvable from an extension; see README
-			callSummaryMaxTokens,
-		);
+		const primaryAuth = auth?.ok ? auth : undefined;
+		const primaryApiKey = directEnabled ? directApiKey : primaryAuth?.apiKey;
+		const primaryHeaders = directEnabled || !primaryAuth ? undefined : sanitizeHeaders(primaryAuth.headers);
+		const primaryEnv = directEnabled ? undefined : primaryAuth?.env;
+		const directStream = directEnabled
+			? createScaleDownDirectStreamFn(createScaleDownDirectTransport({ apiKey: directApiKey as string }), {
+					modelId: resolveScaleDownModelId(),
+				})
+			: undefined;
+
+		// ADR-0013 WP-4: shrink per-request work after a gateway/ScaleDown
+		// timeout. Pure helper, bounded to three rungs; non-transient errors stop
+		// it immediately so warnings are never multiplied.
+		const ladder =
+			scaleDown && gatewayChunkTokens !== undefined
+				? resolveChunkLadder(gatewayChunkTokens, resolveChunkFloor())
+				: [gatewayChunkTokens ?? 0];
+		const attempts: { chunkTokens: number; error?: string; latencyMs: number }[] = [];
+		let result: CompactionResult | undefined;
+		let hardError: unknown;
+		let rateLimitRetried = false;
+		for (let index = 0; index < ladder.length; index += 1) {
+			if (event.signal.aborted) return finish(cancel("abort before summariser attempt"));
+			const rung = ladder[index] as number;
+			const attemptPrep =
+				scaleDown && rung > 0
+					? shapeGatewayPreparation(event.preparation, model, String(rung)).preparation
+					: callPreparation;
+			const attemptModel = scaleDown && rung > 0 ? shapeScaleDownGatewayModel(callModel, String(rung)) : callModel;
+			const startedAt = Date.now();
+			try {
+				result = await deps.compact(
+					attemptPrep,
+					attemptModel,
+					primaryApiKey,
+					primaryHeaders,
+					event.customInstructions,
+					event.signal,
+					callThinking,
+					directStream as Parameters<typeof hostCompact>[7],
+					primaryEnv,
+					undefined, // retry: use the host default policy
+					undefined, // callbacks
+					false, // replayPrefix: not resolvable from an extension; see README
+					callSummaryMaxTokens,
+				);
+				attempts.push({ chunkTokens: rung, latencyMs: Date.now() - startedAt });
+				break;
+			} catch (error) {
+				const latencyMs = Date.now() - startedAt;
+				const errorClass = classifyCompactionError(error);
+				if (event.signal.aborted || errorClass === "abort" || isAbortError(error)) {
+					return finish(cancel("adapter call rejected as an abort"));
+				}
+				const message = describeError(error);
+				const rateLimited = /\b429\b|rate limit/i.test(message);
+				if (rateLimited && !directEnabled && !rateLimitRetried) {
+					// One retry at the SAME rung, then move on (WP-4).
+					rateLimitRetried = true;
+					attempts.push({ chunkTokens: rung, error: message, latencyMs });
+					index -= 1;
+					continue;
+				}
+				if (errorClass === "transient" || rateLimited) {
+					attempts.push({ chunkTokens: rung, error: message, latencyMs });
+					rateLimitRetried = false;
+					debugLog(`flight ${key}: attempt ${rung} failed transiently (${message})`);
+					continue;
+				}
+				hardError = error;
+				break;
+			}
+		}
+
+		if (hardError !== undefined) throw hardError;
+
+		if (result === undefined) {
+			// Ladder exhausted: one merged warning naming every attempt and the
+			// route, then the unchanged session-model fallback (ADR-0011 §3).
+			const targets = attempts.map((attempt) => attempt.chunkTokens).join(" -> ");
+			const latencies = attempts.map((attempt) => `${attempt.latencyMs}ms`).join(", ");
+			const lastError = attempts[attempts.length - 1]?.error ?? "unknown error";
+			ctx.ui.notify(
+				`Compaction summariser ${ref} timed out after ${attempts.length} attempt${
+					attempts.length === 1 ? "" : "s"
+				} (chunk targets ${targets}; latencies ${latencies}; last error: ${lastError}). The failed span covered ${span.span}.${span.recovery}${fallbackNote}`,
+				"warning",
+			);
+			const recovered = await recoverWithSession();
+			debugLog(`flight ${key}: ladder exhausted; session fallback ${recovered ? "resolved" : "empty"}`);
+			return finish(recovered);
+		}
+
 		// Aborts are silent (R-SUMMODEL-009): do not validate or warn for a
 		// superseded compaction whose result will be discarded below.
 		const accepted =
@@ -565,14 +662,18 @@ export async function handleSessionBeforeCompact(
 
 		const errorMessage = error instanceof Error ? error.message : String(error);
 
-		// Defensive: the direct route is normally intercepted before the call. If a
-		// streaming rejection still surfaces, block the ref and recover.
-		if (scaleDownRouteKind === "direct" && (isScaleDownStreamingRejection(error) || /400/.test(errorMessage))) {
+		// Defensive: if the direct adapter was NOT active, a streaming rejection
+		// still means this ref cannot run on the host's streaming path.
+		if (
+			!directEnabled &&
+			scaleDownRouteKind === "direct" &&
+			(isScaleDownStreamingRejection(error) || /400/.test(errorMessage))
+		) {
 			session.capabilityBlockedRefs.add(ref);
 			if (!session.warnedCapability) {
 				session.warnedCapability = true;
 				ctx.ui.notify(
-					`ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here.${fallbackNote} Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
+					`ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here.${fallbackNote} Set SCALEDOWN_API_KEY and enable the direct adapter (QI_SCALEDOWN_DIRECT), use the OpenRouter route (openrouter/scaledown/summarize), or pick another model.`,
 					"warning",
 				);
 			}
@@ -625,9 +726,19 @@ export async function handleSessionBeforeCompact(
 			return finish(await recoverWithSession());
 		}
 
+		if (errorClass === "length" && scaleDown) {
+			// ADR-0013 WP-3.3 / X3: ScaleDown's 4000-token output cap is a hard
+			// maximum; no extension setting can raise it.
+			ctx.ui.notify(
+				`ScaleDown summary hit the documented 4000-token output maximum (advertised ${scaleDownBudget ?? 4000} tokens), so it was NOT persisted. No setting can raise this cap: request a higher limit from ScaleDown (neal@scaledown.ai), or pick a model with a larger output budget.${fallbackNote}`,
+				"warning",
+			);
+			return finish(await recoverWithSession());
+		}
+
 		ctx.ui.notify(
 			errorClass === "transient"
-				? `Compaction summariser ${ref} timed out (${describeError(error)}). If this repeats, run /compact-model test or pick a faster model. The failed request covered ${span.span}.${span.recovery}${fallbackNote}`
+				? `Compaction summariser ${ref} timed out (${describeError(error)}). If this repeats, run /compact-model test or pick a faster model. The failed span covered ${span.span}.${span.recovery}${fallbackNote}`
 				: `Compaction with ${ref} failed: ${describeError(error)}.${fallbackNote}`,
 			"warning",
 		);

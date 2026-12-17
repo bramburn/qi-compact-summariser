@@ -11,6 +11,7 @@ import type { Api, Model } from "@bramburn/qi-ai";
 import type { ModelRegistry } from "@bramburn/qi-coding-agent";
 import { fuzzyFilter } from "@bramburn/qi-tui";
 import { isScaleDownSummariser, isUnsupportedScaleDownDirect, resolveScaleDownBudget } from "./providers/scaledown.ts";
+import { resolveScaleDownDirectMode } from "./scaledown-direct.ts";
 import { getModelSelectorSearchText } from "./search.ts";
 
 export const MAX_PICKER_OPTIONS = 300;
@@ -52,8 +53,8 @@ export function formatTokens(tokens: number): string {
 
 /**
  * Effective output budget shown and ranked by the picker. ScaleDown's direct
- * route hard-caps at 1000 even when the registry advertises more, so display
- * the route-aware number (ADR-0009, R-SUMMODEL-026).
+ * route hard-caps at 4000 even when the registry advertises more, so display
+ * the route-aware number (ADR-0009/0013, R-SUMMODEL-026/040).
  */
 export function outputBudget(model: Model<Api>): number {
 	return isScaleDownSummariser(model) ? resolveScaleDownBudget(model) : model.maxTokens;
@@ -63,7 +64,14 @@ export function outputBudget(model: Model<Api>): number {
 export function toCandidate(model: Model<Api>): Candidate {
 	const maxTokens = outputBudget(model);
 	const parts = [`ctx ${formatTokens(model.contextWindow)}`, `out ${formatTokens(maxTokens)}`];
-	if (isUnsupportedScaleDownDirect(model)) parts.push("streaming unsupported");
+	if (isUnsupportedScaleDownDirect(model)) {
+		const envKey = process.env.SCALEDOWN_API_KEY?.trim() || process.env.QI_SCALEDOWN_API_KEY?.trim();
+		parts.push(
+			resolveScaleDownDirectMode(model, envKey) === "direct"
+				? "direct: extension transport"
+				: "streaming unsupported",
+		);
+	}
 	if (model.reasoning) parts.push("reasoning");
 	return {
 		provider: model.provider,

@@ -407,8 +407,11 @@ describe("ScaleDown error mapping", () => {
 		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
 		hostCompactionModel = { provider: bigGateway.provider, modelId: bigGateway.id };
 		const prep = { ...preparation(), tokensBefore: 180_000 } as never;
-		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
-		compactMock.mockResolvedValueOnce(fakeCompactionResult("session-model summary"));
+		compactMock
+			.mockRejectedValueOnce(new Error("Summarization failed: 504"))
+			.mockRejectedValueOnce(new Error("Summarization failed: 504"))
+			.mockRejectedValueOnce(new Error("Summarization failed: 504"))
+			.mockResolvedValueOnce(fakeCompactionResult("session-model summary"));
 
 		const result = await handleSessionBeforeCompact(
 			fakeCompactEvent({ preparation: prep }),
@@ -417,7 +420,7 @@ describe("ScaleDown error mapping", () => {
 		);
 
 		expect(result?.compaction?.summary).toBe("session-model summary");
-		expect(compactMock).toHaveBeenCalledTimes(2);
+		expect(compactMock).toHaveBeenCalledTimes(4);
 		const [fallbackPrep, fallbackModel] = lastCall();
 		expect(fallbackModel).toBe(sessionModel);
 		expect(fallbackPrep).toBe(prep);
@@ -425,6 +428,7 @@ describe("ScaleDown error mapping", () => {
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]?.message).toContain("504");
 		expect(warnings[0]?.message).toContain("3 messages / 180000 tokens");
+		expect(warnings[0]?.message).toContain("48000 -> 24000 -> 16000");
 		expect(warnings[0]?.message).toContain("session-provider/session-model");
 	});
 
@@ -450,14 +454,14 @@ describe("ScaleDown error mapping", () => {
 		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const fake = fakeRegistry({ models: [sessionModel, gatewayScaleDown], unauthenticated: [sessionModel.provider] });
 		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
-		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 504"));
+		compactMock.mockRejectedValue(new Error("Summarization failed: 504"));
 		const result = await handleSessionBeforeCompact(
 			fakeCompactEvent({ preparation: { ...preparation() } as never }),
 			context.ctx,
 			createSummariserSession(),
 		);
 		expect(result).toBeUndefined();
-		expect(compactMock).toHaveBeenCalledTimes(1);
+		expect(compactMock).toHaveBeenCalledTimes(3);
 		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
 	});
 

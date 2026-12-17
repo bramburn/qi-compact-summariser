@@ -51,6 +51,11 @@
 | W-45 | Session-model fallback when `hostRef` is ScaleDown/capability-blocked, including later blocked compactions | W-44 | R-SUMMODEL-007, R-SUMMODEL-008, R-SUMMODEL-035, ADR-0011 | `test/summarise-scaledown.test.ts`, `test/summarise-capability.test.ts`, `test/summarise-concurrency.test.ts` |
 | W-46 | Abort terminates the intercepted host run: `{ cancel: true }` at every observation point, total abort detection, typed flight outcomes, silent proactive abort handling | W-45 | R-SUMMODEL-009, R-SUMMODEL-025, R-SUMMODEL-036, ADR-0012 | `test/abort-cancels-host-run.test.ts`, `test/errors.test.ts`, `test/inflight.test.ts`, `test/incident-replay.test.ts`, `test/proactive.test.ts`, `test/summarise-concurrency.test.ts` |
 
+| W-47 | Direct non-streaming ScaleDown transport: one user message per host chunk, inner `finish_reason` -> `stopReason`, 4000 clamp | W-46 | R-SUMMODEL-037, R-SUMMODEL-038, R-SUMMODEL-040, ADR-0013 | `test/scaledown-direct.test.ts` |
+| W-48 | Direct-mode resolution and exact ADR-0011 opt-out (`QI_SCALEDOWN_DIRECT=off`) | W-47 | R-SUMMODEL-039, ADR-0013 | `test/scaledown-direct.test.ts`, `test/summarise-scaledown.test.ts` |
+| W-49 | Descending chunk ladder with same-rung 429 retry and one merged exhaustion warning | W-48 | R-SUMMODEL-041, R-SUMMODEL-042, ADR-0013 | `test/scaledown-direct.test.ts`, `test/summarise-scaledown.test.ts` |
+| W-50 | `/compact-model status` direct route lines, gateway X2 warning, direct selection confirmation, free models + summarize probe | W-49 | R-SUMMODEL-043, R-SUMMODEL-044, ADR-0013 | `test/scaledown-direct.test.ts`, `test/command.test.ts` |
+
 ## Verification strategy
 
 - Unit tests call the extension factory and handlers directly with stubbed
@@ -88,7 +93,11 @@ not sufficient.
 - Reading or writing the DeepSeek harness `replayPrefixSummarisation` setting.
 - Adding a qi-side compatibility-manifest entry.
 - npm publishing and release automation.
-- Interactive TUI verification (no tmux available in the build environment).
+- Direct ScaleDown transport is covered by unit tests with a stubbed `fetch`
+(no live credential is required in CI) plus the live probes recorded in
+`scripts/probe-scaledown.ts` and ADR-0013.
+
+Interactive TUI verification (no tmux available in the build environment).
   The picker path is covered by unit tests against `ctx.ui.select` and
   `ctx.ui.custom`, and by tests that construct and drive the real host
   `ModelSelectorComponent` without a terminal.

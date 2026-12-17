@@ -37,6 +37,16 @@ import {
 	unwrapScaleDownSummary,
 } from "./providers/scaledown.ts";
 import { COMPACT_MODEL_ENV, parseModelRef, refToString } from "./resolve.ts";
+import {
+	createScaleDownDirectTransport,
+	resolveScaleDownApiKey,
+	resolveScaleDownDirectMode,
+	resolveScaleDownModelId,
+	resolveScaleDownTimeoutMs,
+	SCALEDOWN_API_BASE,
+	SCALEDOWN_MAX_OUTPUT_TOKENS,
+	SCALEDOWN_MODELS_PATH,
+} from "./scaledown-direct.ts";
 import type { SummariserSession } from "./session.ts";
 
 const SUBCOMMANDS = ["status", "list", "host", "clear", "reset", "test", "help"] as const;
@@ -328,20 +338,26 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 		return;
 	}
 
-	// The direct API cannot stream, and qi always streams compaction (W-40), so
-	// persisting it would only break overflow recovery (ADR-0011).
-	if (isUnsupportedScaleDownDirect(model)) {
-		const suggestion = findScaleDownGatewayRef(ctx, session) ?? "openrouter/scaledown/summarize";
-		notify(
-			ctx,
-			`Cannot set ${ref}: ScaleDown's direct API rejects streaming requests, and qi always streams compaction (fails with HTTP 400). Use ${suggestion} or another model; qi settings were not changed.`,
-			"warning",
-		);
-		return;
+	// ADR-0013: when a ScaleDown key resolves, the extension injects a
+	// non-streaming direct transport, so a direct ref becomes usable. Without that
+	// adapter a direct ref can only break the host's streaming path.
+	let directEnabled = false;
+	if (isScaleDownSummariser(model)) {
+		const directKey = await resolveScaleDownApiKey(ctx.modelRegistry, model);
+		directEnabled = resolveScaleDownDirectMode(model, directKey) === "direct";
+		if (!directEnabled && isUnsupportedScaleDownDirect(model)) {
+			const suggestion = findScaleDownGatewayRef(ctx, session) ?? "openrouter/scaledown/summarize";
+			notify(
+				ctx,
+				`Cannot set ${ref}: ScaleDown's direct API rejects streaming requests, and qi always streams compaction (fails with HTTP 400). Use ${suggestion}, set SCALEDOWN_API_KEY and enable the direct adapter (QI_SCALEDOWN_DIRECT), or pick another model; qi settings were not changed.`,
+				"warning",
+			);
+			return;
+		}
 	}
 
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	if (!auth.ok) {
+	if (!auth.ok && !directEnabled) {
 		notify(
 			ctx,
 			`Cannot use ${ref} for summarisation: ${auth.error}. Configure auth for "${candidate.provider}" first.`,
@@ -375,9 +391,12 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 		current && model.maxTokens <= current.maxTokens
 			? ` Warning: its output budget (${formatTokens(model.maxTokens)}) does not exceed the session model's (${formatTokens(current.maxTokens)}).`
 			: "";
+	const directNote = directEnabled
+		? " The direct ScaleDown route works only through this extension's non-streaming adapter; qi's own built-in compaction (which never runs the adapter) will fail on this ref because ScaleDown rejects streaming."
+		: "";
 	notify(
 		ctx,
-		`Compaction model set to ${ref} in qi settings (global) — applies to all sessions; running sessions pick it up after /reload or restart. Context ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, budget ${budget}.${warning}`,
+		`Compaction model set to ${ref} in qi settings (global) — applies to all sessions; running sessions pick it up after /reload or restart. Context ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, budget ${budget}.${warning}${directNote}`,
 		"info",
 	);
 }
@@ -393,11 +412,14 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 	lines.push(`qi compaction model: ${hostRef ?? "none"} (persisted, global)`);
 	if (hostRef) {
 		const hostModel = resolveHostModel(ctx, hostRef);
-		if (hostModel && isUnsupportedScaleDownDirect(hostModel)) {
-			level = "warning";
-			lines.push(
-				"Warning: this ScaleDown model is on the direct API, which rejects streaming; compaction will use the session model instead. Prefer /compact-model openrouter/scaledown/summarize, or /compact-model clear.",
-			);
+		if (hostModel && isScaleDownSummariser(hostModel)) {
+			const hostKey = await resolveScaleDownApiKey(ctx.modelRegistry, hostModel);
+			if (isUnsupportedScaleDownDirect(hostModel) && resolveScaleDownDirectMode(hostModel, hostKey) !== "direct") {
+				level = "warning";
+				lines.push(
+					"Warning: this ScaleDown model is on the direct API, which rejects streaming; compaction will use the session model instead. Set SCALEDOWN_API_KEY and enable the direct adapter (QI_SCALEDOWN_DIRECT), or prefer /compact-model openrouter/scaledown/summarize.",
+				);
+			}
 		}
 	}
 	if (envRaw) {
@@ -418,10 +440,23 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 				? "Adapter: extension intercepts to shape the ScaleDown request (ADR-0009)."
 				: "Adapter: not needed; the extension makes the host compaction call.",
 		);
-		if (isScaleDownSummariser(plan.model) && scaleDownRoute(plan.model) === "gateway") {
-			lines.push(
-				`ScaleDown gateway chunk target: ${resolveScaleDownGatewayChunkTokens(plan.model)} input tokens/chunk (QI_SCALEDOWN_CHUNK_TOKENS to override); summarises only the active un-compacted working window.`,
-			);
+		if (isScaleDownSummariser(plan.model)) {
+			const directKey = await resolveScaleDownApiKey(ctx.modelRegistry, plan.model);
+			const directEnabled = resolveScaleDownDirectMode(plan.model, directKey) === "direct";
+			const chunkTarget = resolveScaleDownGatewayChunkTokens(plan.model);
+			if (directEnabled) {
+				lines.push(
+					`ScaleDown route: direct (${SCALEDOWN_API_BASE.replace("https://", "")}/v1, model ${resolveScaleDownModelId()}); chunk target ${chunkTarget} input tokens/chunk, per-request timeout ${resolveScaleDownTimeoutMs()}ms, output cap ${SCALEDOWN_MAX_OUTPUT_TOKENS} (hard maximum), auth: SCALEDOWN_API_KEY`,
+				);
+			} else if (scaleDownRoute(plan.model) === "gateway") {
+				lines.push(
+					`ScaleDown gateway chunk target: ${chunkTarget} input tokens/chunk (QI_SCALEDOWN_CHUNK_TOKENS to override); summarises only the active un-compacted working window.`,
+				);
+				level = "warning";
+				lines.push(
+					"Warning: ScaleDown reads only the LAST user message as input. The OpenRouter route sends one user message per host segment, so earlier segments can be dropped (confirmed live, ADR-0013 X2). Set SCALEDOWN_API_KEY to use the lossless direct route.",
+				);
+			}
 		}
 	} else if (hostRef) {
 		lines.push(`Effective: ${hostRef} (qi built-in compaction)`);
@@ -435,6 +470,78 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 	);
 
 	notify(ctx, lines.join("\n"), level);
+}
+
+async function runDirectScaleDownTest(
+	ctx: ExtensionCommandContext,
+	ref: string,
+	label: string,
+	apiKey: string,
+): Promise<void> {
+	const started = Date.now();
+	try {
+		const modelsResponse = await fetch(`${SCALEDOWN_API_BASE}${SCALEDOWN_MODELS_PATH}`, {
+			headers: { "x-api-key": apiKey },
+			signal: AbortSignal.timeout(20_000),
+		});
+		const modelsBody = await modelsResponse.text();
+		let ids: string[] = [];
+		try {
+			const parsed = JSON.parse(modelsBody) as { data?: Array<{ id?: string }> };
+			ids = (parsed.data ?? []).map((entry) => entry.id ?? "").filter(Boolean);
+		} catch {
+			ids = [];
+		}
+		notify(
+			ctx,
+			`ScaleDown models check: HTTP ${modelsResponse.status}; summarize ${ids.includes("summarize") ? "listed" : "not listed"}, summarize-1 ${ids.includes("summarize-1") ? "listed" : "not listed"}.`,
+			modelsResponse.ok ? "info" : "warning",
+		);
+		if (!modelsResponse.ok) return;
+
+		const transport = createScaleDownDirectTransport({ apiKey });
+		const response = await transport({
+			modelId: resolveScaleDownModelId(),
+			instructions:
+				"You summarise conversations. Use this EXACT format: ## Goal, then ## Progress with bullet points. Preserve exact file paths.",
+			text: "The user asked to fix a failing test in src/a.ts. The assistant read src/a.ts and found an off-by-one error in the loop bound. The assistant edited the file and reran the test.",
+			maxOutputTokens: 64,
+			signal: AbortSignal.timeout(60_000),
+		});
+		const elapsed = Date.now() - started;
+		let envelope: { latency_ms?: number; input_tokens?: number } | undefined;
+		try {
+			envelope = JSON.parse(response.envelopeText);
+		} catch {
+			envelope = undefined;
+		}
+		const unwrapped = unwrapScaleDownSummary(response.envelopeText, { allowPlainText: false });
+		if (!unwrapped.ok) {
+			notify(
+				ctx,
+				`Summariser test: ${ref} (${label}) responded, but the ScaleDown envelope was malformed (${unwrapped.reason}). Nothing was persisted.`,
+				"warning",
+			);
+			return;
+		}
+		if (unwrapped.truncated) {
+			notify(
+				ctx,
+				`Summariser test: ${ref} (${label}) hit ScaleDown's 4000-token output maximum and returned an incomplete summary. Nothing was persisted.`,
+				"warning",
+			);
+			return;
+		}
+		const structured = /##\s*Goal/i.test(unwrapped.summary);
+		notify(
+			ctx,
+			`Summariser test ok: ${ref} (${label}) — ScaleDown direct, model ${resolveScaleDownModelId()}, latency ${envelope?.latency_ms ?? elapsed}ms, input_tokens ${envelope?.input_tokens ?? response.promptTokens ?? 0}, envelope parsed, structured format ${structured ? "preserved" : "NOT preserved"}, summary ${unwrapped.summary.length} chars. Nothing was persisted.`,
+			"info",
+		);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		notify(ctx, `Summariser test failed for ${ref} (${label}): ${message}. Nothing was persisted.`, "warning");
+	}
 }
 
 async function runTest(ctx: ExtensionCommandContext, session: SummariserSession): Promise<void> {
@@ -478,13 +585,20 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	const started = Date.now();
 	const now = Date.now();
 	const scaleDown = isScaleDownSummariser(model);
-	if (scaleDown && scaleDownRoute(model) === "direct") {
-		notify(
-			ctx,
-			`${ref} is on ScaleDown's direct API, which rejects streaming requests; qi always streams compaction. The probe would fail with a bare 400. Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
-			"warning",
-		);
-		return;
+	if (scaleDown) {
+		const directKey = await resolveScaleDownApiKey(ctx.modelRegistry, model);
+		if (resolveScaleDownDirectMode(model, directKey) === "direct" && directKey) {
+			await runDirectScaleDownTest(ctx, ref, label, directKey);
+			return;
+		}
+		if (scaleDownRoute(model) === "direct") {
+			notify(
+				ctx,
+				`${ref} is on ScaleDown's direct API, which rejects streaming requests; qi always streams compaction. The probe would fail with a bare 400. Set SCALEDOWN_API_KEY and enable the direct adapter (QI_SCALEDOWN_DIRECT), use the OpenRouter route (openrouter/scaledown/summarize), or pick another model.`,
+				"warning",
+			);
+			return;
+		}
 	}
 	let response: AssistantMessage;
 	try {

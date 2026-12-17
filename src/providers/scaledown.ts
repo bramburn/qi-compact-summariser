@@ -21,11 +21,15 @@
 
 import type { SessionBeforeCompactEvent } from "@bramburn/qi-coding-agent";
 
-/** Direct-route hard cap. Larger `max_tokens` values are capped server-side. */
-export const SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS = 1000;
+/**
+ * Direct-route hard cap. The docs list 4000 as both the default and the
+ * maximum: larger `max_tokens` values are capped server-side
+ * (https://docs.scaledown.ai/api-reference/summarize.md, ADR-0013).
+ */
+export const SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS = 4000;
 
 /** Fallback when the registry does not advertise an output budget. */
-const DEFAULT_OUTPUT_TOKENS = 1000;
+const DEFAULT_OUTPUT_TOKENS = 4000;
 
 export type ScaleDownRoute = "direct" | "gateway";
 
@@ -50,6 +54,8 @@ export interface ScaleDownModelLike {
 export const SCALEDOWN_GATEWAY_CHUNK_TOKENS = 48_000;
 export const SCALEDOWN_MIN_CHUNK_TOKENS = 16_000;
 export const SCALEDOWN_CHUNK_ENV = "QI_SCALEDOWN_CHUNK_TOKENS";
+export const SCALEDOWN_CHUNK_FLOOR_ENV = "QI_SCALEDOWN_CHUNK_FLOOR";
+export const SCALEDOWN_DEFAULT_CHUNK_FLOOR = 16_000;
 
 /** Host chunk-size fraction (qi 0.85.2, `generateSummaryWithUsage`). */
 const HOST_CHUNK_FRACTION = 0.4;
@@ -91,6 +97,29 @@ export function resolveScaleDownGatewayChunkTokens(
 			? Math.floor(parsed)
 			: SCALEDOWN_GATEWAY_CHUNK_TOKENS;
 	return Math.min(Math.max(requested, floor), ceiling);
+}
+
+/**
+ * Adaptive chunk ladder (ADR-0013 WP-4). Descending `[start, floor(start/2),
+ * floor]`, deduped and clamped to `[floor, start]`. Pure: no env reads, no I/O,
+ * so it can be unit-tested directly. The default 48 000 start yields
+ * `[48000, 24000, 16000]`.
+ */
+export function resolveChunkLadder(startTokens: number, floorTokens = SCALEDOWN_DEFAULT_CHUNK_FLOOR): number[] {
+	const start = Math.max(1, Math.floor(startTokens));
+	const floor = Math.min(Math.max(1, Math.floor(floorTokens)), start);
+	const rungs = [start, Math.floor(start / 2), floor].filter((value) => value >= floor && value <= start);
+	return [...new Set(rungs)].sort((a, b) => b - a);
+}
+
+/** Resolve the ladder floor, `QI_SCALEDOWN_CHUNK_FLOOR` clamped to [4000, 48000]. */
+export function resolveChunkFloor(env: string | undefined = process.env[SCALEDOWN_CHUNK_FLOOR_ENV]): number {
+	const parsed = Number(env);
+	const requested =
+		typeof env === "string" && env.trim().length > 0 && Number.isFinite(parsed) && parsed > 0
+			? Math.floor(parsed)
+			: SCALEDOWN_DEFAULT_CHUNK_FLOOR;
+	return Math.min(Math.max(requested, 4_000), SCALEDOWN_GATEWAY_CHUNK_TOKENS);
 }
 
 /**

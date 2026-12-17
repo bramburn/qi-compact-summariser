@@ -58,7 +58,7 @@ selection. If you are on a qi build with the settings submenu, `/settings` ->
 | Send one probe request | no | `/compact-model test` |
 | Non-interactive override | no | `QI_COMPACT_MODEL` env var |
 | Where the selection is stored | qi `settings.json` (global) | same key, written with the documented API |
-| ScaleDown request shaping | no | yes, the adapter intercepts (ADR-0009) |
+| ScaleDown request shaping | no | yes, the adapter intercepts; the direct route adds a non-streaming transport (ADR-0009/0013) |
 
 Because the key is global, a selection applies to **every session on the
 machine**, not just this project or this conversation. The success message says
@@ -198,115 +198,126 @@ different fallback or env override produces one advisory per session.
 ## Using ScaleDown as the summariser
 
 ScaleDown's `summarize` model is a cheap, purpose-built summariser. It is not a
-general chat model: it accepts only `system` + a final `user` message, and
-hard-caps its output. The extension ships a documented adapter (ADR-0009) so
-selecting it no longer produces
+general chat model: it accepts only `system` + a final `user` message, reads
+**only the last user message** as its input, rejects streaming, and hard-caps
+output at 4000 tokens. The extension ships a documented adapter (ADR-0009,
+ADR-0013) so selecting it never produces
 `400: Tool calls and tool messages are not supported`.
-
-> **Use the OpenRouter route.** ScaleDown's **direct** API rejects streaming
-> (`400 Streaming is not supported for this model`), and qi ≥ 0.85 always
-> streams compaction requests. `/compact-model` therefore refuses to write a
-> direct ref to qi's settings and names the gateway route instead. If a direct
-> ref is already persisted, `status` warns, proactive compaction stays inert,
-> and compaction recovers with the session model instead of failing.
 
 ### Routes and output budgets
 
-| Route | baseUrl | Advertised output | Effective budget | Works on qi ≥ 0.85 |
+| Route | baseUrl | Advertised output | Effective budget | Input handling |
 | --- | --- | --- | --- | --- |
-| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 | no - rejects streaming |
-| OpenRouter / Kilo | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) | yes |
+| Direct ScaleDown | `https://api.scaledown.ai/v1` | 4000 (hard maximum) | 4000 | extension sends exactly one user message per host chunk |
+| OpenRouter / Kilo | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) | host sends one user message per segment; **earlier segments are dropped by ScaleDown** |
 
-The registry's `maxTokens` is an upper bound: the adapter never raises it, and
-only lowers it for the direct route's documented cap. A gateway's advertised
-limit is not a guarantee, so the **inner `finish_reason` in ScaleDown's JSON
-envelope** is always the authoritative truncation signal.
+ScaleDown documents 4000 as both the default and the maximum; larger
+`max_tokens` values are capped server-side. The registry's `maxTokens` is an
+upper bound: the adapter never raises it and lowers anything above 4000. The
+**inner `finish_reason` in ScaleDown's JSON envelope** is always the
+authoritative truncation signal.
 
-**Recommendation:** use the OpenRouter route for compaction. Besides being the
-only route that works with qi's streaming compaction, its 4x budget means richer
-summaries and fewer short truncations; you opt in by adding the model with
-`maxTokens: 4000` as shown in "A model you expect is not listed".
+### Direct is the default when a key exists
+
+ScaleDown reads only the last user message. A live three-message probe retained
+only the last message ("Charlie") and silently dropped "ALPHA" and "bravo"; a
+single-message probe preserved all three (ADR-0013, X2). The gateway route's
+one-user-message-per-segment shaping therefore loses content. When a ScaleDown
+key resolves, the extension **prefers the direct route even for a gateway ref**,
+because it controls the wire format and joins every message in a chunk into one
+user message.
+
+```bash
+export SCALEDOWN_API_KEY=...            # or QI_SCALEDOWN_API_KEY
+# optional:
+export QI_SCALEDOWN_DIRECT=off          # restore the pre-ADR-0013 blocked path
+export QI_SCALEDOWN_MODEL_ID=summarize  # default: summarize-1
+export QI_SCALEDOWN_CHUNK_TOKENS=48000  # ladder start
+export QI_SCALEDOWN_CHUNK_FLOOR=16000   # ladder floor (clamped 4000..48000)
+export QI_SCALEDOWN_TIMEOUT_MS=300000   # per-request timeout (30000..900000)
+```
+
+With no key, or with `QI_SCALEDOWN_DIRECT=off`, behaviour is byte-for-byte the
+pre-ADR-0013 behaviour: a direct ref is refused at selection, `status` warns,
+and an already-persisted ref recovers with the session model.
 
 ### Setup
 
 The model must be registered with qi, because qi's OpenRouter catalog drops
-models that cannot drive tools (ADR-0001). Add it to
-`~/.qi/agent/models.json` (OpenRouter example above). A direct provider pointing
-at `https://api.scaledown.ai/v1` can be registered, but see the streaming
-incompatibility above. Auth uses the host's normal credential flow (`x-api-key`
-or `Authorization: Bearer` both work for ScaleDown), then select it:
+models that cannot drive tools (ADR-0001). Add it to `~/.qi/agent/models.json`
+(OpenRouter example above). A direct provider pointing at
+`https://api.scaledown.ai/v1` can also be registered; the extension's transport
+makes it usable. Auth uses the host's normal credential flow (`x-api-key` or
+`Authorization: Bearer` both work), then select it:
 
 ```
-/compact-model scaledown/summarize     # OpenRouter route, 4000 tokens
-/compact-model test                    # plain probe + envelope check
+/compact-model scaledown/summarize # direct when SCALEDOWN_API_KEY is set
+/compact-model test                # free models check + tiny summarize probe
 ```
+
+> **Selection caveat:** qi's own built-in compaction never runs the extension's
+> non-streaming transport, so a persisted direct ref still fails context-overflow
+> recovery. `/compact-model` says this when it writes the setting.
 
 ### What the adapter does
 
-- Renders the transcript as plain text with no `tool`/`toolResult` roles. The
- **direct** route uses one role-labelled user message (and is blocked anyway);
- the **gateway** route keeps per-message boundaries, segments oversized
- messages, and lets the host map-reduce ~48k-token chunks.
+- Calls `POST /v1/chat/completions` with `stream` absent, no
+  `temperature`/`top_p`/`document`, and `max_tokens` clamped to `[1, 4000]`.
+- Joins every message in a host chunk (including tool calls and results) into
+  exactly **one** user message, so nothing before the last message is lost.
+- Synthesizes the assistant message the host expects and maps the inner
+  `finish_reason` to `stopReason: "length"`, so qi's split-and-retry and the
+  outer truncation guard run unchanged.
 - Clamps the output budget route-aware and clears unsupported sampling
- parameters (ScaleDown accepts only `max_tokens`).
-- Unwraps the JSON envelope on the direct route and persists the parsed
- `summary` (plus the host's `<read-files>`/`<modified-files>` block); on the
- gateway route, which returns plain markdown, it persists that text. The raw
- JSON is never persisted.
-- Refuses an inner `finish_reason: "length"` result on the direct route even
- when the outer reason is `"stop"`; on the gateway the host's outer reason and
- split-and-retry guard truncation (R-SUMMODEL-007/028).
+  parameters.
+- Unwraps the JSON envelope and persists the parsed `summary` (plus the host's
+  `<read-files>`/`<modified-files>` block); the raw envelope is never persisted.
+- Retries a 429 once at the same chunk target, then halves the target and floors
+  it (see the ladder below).
 
-### Trade-off
+**The host remains the only chunker.** The extension never splits, retries, or
+persists compaction itself; it only shapes the request and supplies the
+transport.
 
-The gateway advertises 4000 output tokens and the direct API hard-caps at 1000.
-Both are shown in the picker and the probe reports the effective budget.
-ScaleDown offers a higher direct limit on request (neal@scaledown.ai); the
-OpenRouter route already provides 4000 and is the only usable route on qi
-builds that stream compaction.
-
-### Large sessions and the gateway chunker
+### Large sessions and the chunk ladder
 
 A session that has never compacted successfully keeps its entire transcript in
 the next `messagesToSummarize`; failed compactions persist nothing, so the span
-only grows. Sending a 1M+ token span as one request is what produces a gateway
-`400` or `504`, so the gateway route no longer does that:
+only grows. Sending a 1M+ token span as one request is what produced the gateway
+`504`, so ScaleDown requests are bounded:
 
-- Each message keeps its boundary; tool calls and results are rendered as text
- inside plain user messages. The host sees N messages, so qi's own chunker,
- sequential folding, and split-and-retry run as they would for any other model.
-- Any message larger than half a chunk (a giant `read`/`repomix` output) is split
- on newline boundaries into `[part i/n]` messages, so one huge tool result can
- never form an unsplittable chunk.
 - The extension hands `compact()` a shaped `contextWindow` derived from qi's real
- chunk formula (`floor(window * 0.4)`), targeting **48000 input tokens per
- chunk** by default (`QI_SCALEDOWN_CHUNK_TOKENS` override, clamped to
- [16000, registry ceiling]). This is request shaping only: the extension never
- chunks, retries, or calls the provider itself.
-- It never raises the window, and the original preparation is never mutated.
- The direct route keeps the single-message flatten and stays blocked.
+  chunk formula (`floor(window * 0.4)`), targeting **48000 input tokens per
+  chunk** by default (`QI_SCALEDOWN_CHUNK_TOKENS`, clamped to
+  `[16000, registry ceiling]`).
+- On a transient failure the ladder retries the same target once for a 429, then
+  descends `48000 -> 24000 -> 16000` (`QI_SCALEDOWN_CHUNK_FLOOR` sets the floor).
+  Non-transient errors stop immediately.
+- Each attempt re-shapes from the original preparation; the caller's event is
+  never mutated.
+- After all rungs fail, **one** warning names every target, each attempt's
+  latency, the last error, the route, and the span.
 
 The first compaction of an already-huge session is therefore several sequential
-gateway requests (slow), and each chunk's summary must fit the 4k output budget.
+requests (slow), and each chunk's summary must fit the 4000 output budget.
 
 **Unsticking a session that has never compacted:** select a large-context,
 non-ScaleDown model, run `/compact` once so a baseline summary is persisted, then
-switch back to `openrouter/scaledown/summarize`. From then on ScaleDown only sees
-the incremental span (previous summary + new messages), which its 4k output
-handles comfortably. The timeout warning says this too, and reports the failed
-span size and chunk window so the cause is visible.
+switch back. From then on ScaleDown only sees the incremental span (previous
+summary + new messages), which its 4k output handles comfortably.
 
-`/compact-model status` prints `ScaleDown gateway chunk target: <n> input
-tokens/chunk` when a gateway ScaleDown model is effective.
+`/compact-model status` prints the effective route. In direct mode it shows the
+model, chunk target, per-request timeout, and hard cap. In gateway mode it warns
+that earlier segments can be dropped and names `SCALEDOWN_API_KEY` as the
+lossless remedy.
 
 **When the summariser fails:** if qi's `compactionModel` is the ScaleDown model
 itself (or a capability-blocked ref), returning to qi's built-in compaction
 would call that same model without the adapter. Instead, the extension runs one
 fallback `compact()` with the **session model** and the unmutated preparation,
 inside the same single-flight guard, and says so in the warning. Later
-compactions in that session keep recovering silently with the session model
-until you change `/compact-model`. Aborts still produce no notification and no
-fallback call.
+compactions keep recovering silently until you change `/compact-model`. Aborts
+produce no notification and no fallback call.
 
 ### Error remedies
 
@@ -314,11 +325,14 @@ fallback call.
 | --- | --- | --- |
 | 400 "no input text" | Flattening produced nothing | Prevented before the call (silent abstain) |
 | 402 | Insufficient credits | One warning; built-in compaction takes over |
-| 400 "Streaming is not supported" | Direct API rejects qi's streaming request | One warning naming the OpenRouter route; the ref is blocked for the session |
+| 400 "Streaming is not supported" | Direct API rejects a streaming request | Only reachable with the adapter disabled; the ref is blocked and recovers with the session model |
 | 422 | Malformed request body | One warning naming a compatibility problem |
-| 500 / 504 | Inference unavailable / timeout | One transient warning with the span size, chunk target, and the unsticking recipe; recovers with the session model when the host ref is ScaleDown (R-SUMMODEL-021/035) |
-| 400 streaming (direct route) | ScaleDown direct rejects qi's streaming request | Refused at selection; an already-persisted ref recovers with the session model |
-| Inner `finish_reason: "length"` | Summary hit the cap | One warning; the summary is **not** persisted |
+| 429 | Rate limited | Retried once at the same chunk target, then the ladder descends |
+| 500 / 504 | Inference unavailable / timeout | Ladder `48000 -> 24000 -> 16000`, then one merged warning and the session-model fallback |
+| Inner `finish_reason: "length"` | Summary hit the hard cap | One warning naming the documented 4000-token maximum; the summary is **not** persisted |
+
+ScaleDown grants a higher direct limit on request (neal@scaledown.ai); no
+extension setting can raise the 4000 cap.
 
 ## What gets summarised (active working window vs raw history)
 

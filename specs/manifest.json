@@ -114,6 +114,13 @@
  "path": "specs/adr/0012-abort-cancels-host-run.md",
  "title": "Abort cancels the host run",
  "status": "accepted"
+ },
+ {
+  "id": "ADR-0013",
+  "type": "adr",
+  "path": "specs/adr/0013-direct-scaledown-transport.md",
+  "title": "Direct ScaleDown summarisation with a non-streaming transport",
+  "status": "accepted"
  }
   ]
 }

@@ -144,9 +144,9 @@ describe("ScaleDown route-aware display budget", () => {
 			maxTokens: 8_192,
 		});
 		const [candidate] = collectCandidates(fakeRegistry({ models: [model] }).registry);
-		expect(candidate?.maxTokens).toBe(1000);
-		expect(candidate?.detail).toContain("out 1k");
-		expect(summaryBudget(model, {})).toBe(1000);
+		expect(candidate?.maxTokens).toBe(4000);
+		expect(candidate?.detail).toContain("out 4k");
+		expect(summaryBudget(model, {})).toBe(4000);
 	});
 
 	it("keeps the gateway-advertised budget", () => {
@@ -177,15 +177,18 @@ describe("summaryBudget", () => {
 });
 
 describe("ScaleDown candidate annotation", () => {
-	it("marks the direct route as streaming unsupported", () => {
-		const fake = fakeRegistry({
-			models: [
-				fakeModel("scaledown", "summarize", { baseUrl: "https://api.scaledown.ai/v1" }),
-				fakeModel("openrouter", "scaledown/summarize", { baseUrl: "https://openrouter.ai/api/v1" }),
-			],
-		});
+	it("marks the direct route as unsupported unless the adapter key is present", () => {
+		const models = [
+			fakeModel("scaledown", "summarize", { baseUrl: "https://api.scaledown.ai/v1" }),
+			fakeModel("openrouter", "scaledown/summarize", { baseUrl: "https://openrouter.ai/api/v1" }),
+		];
+		const fake = fakeRegistry({ models });
 		const byRef = new Map(collectCandidates(fake.registry).map((candidate) => [candidate.ref, candidate]));
 		expect(byRef.get("scaledown/summarize")?.detail).toContain("streaming unsupported");
+		process.env.SCALEDOWN_API_KEY = "k";
+		delete process.env.QI_SCALEDOWN_DIRECT;
+		const enabled = collectCandidates(fake.registry).find((candidate) => candidate.ref === "scaledown/summarize");
+		expect(enabled?.detail).toContain("direct: extension transport");
 		expect(byRef.get("openrouter/scaledown/summarize")?.detail).not.toContain("streaming unsupported");
 	});
 });

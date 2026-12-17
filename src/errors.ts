@@ -23,7 +23,7 @@ const BILLING = /\b402\b|insufficient (?:credit|credits|balance|quota)|payment r
 const REQUEST = /\b422\b|invalid request body|malformed (?:request|body)|no input text/i;
 const LENGTH = /hit the token cap|stopReason.*length|summary is incomplete/i;
 const TRANSIENT =
-	/\b50[0234]\b|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
+	/\b50[0234]\b|\b429\b|rate limit|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
