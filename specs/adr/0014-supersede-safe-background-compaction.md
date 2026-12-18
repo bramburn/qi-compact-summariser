@@ -2,7 +2,7 @@
 
 Status: accepted
 
-Date: 2026-12-19
+Date: 2026-12-18
 
 Amends: R-SUMMODEL-022 (proactive trigger gains supersede gates)
 
