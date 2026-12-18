@@ -464,6 +464,41 @@ discards as stale, and cannot force the hot-swap earlier than the host's next
 safe boundary. Waiting for a proactive summary to *start* is bounded, because
 the host resolves auth before invoking the hook.
 
+### Supersedes and the red "Operation aborted" box
+
+The host discards any in-flight background summarisation when a newer
+compaction request arrives: `compactInBackground()` and blocking `compact()`
+both call `_abortBackgroundCompaction()`, and so do the host's own threshold
+and overflow auto-compaction paths. It also cannot be observed from an
+extension - `ExtensionContext` exposes no background-compaction state. Without
+a guard, the proactive trigger re-requested the same summary at the next turn
+end, throwing away a nearly-finished one each time until a compaction failed.
+
+Since ADR-0014/R-SUMMODEL-038:
+
+- The proactive trigger is inert while an extension flight or a pending
+ proactive request is live, and for 60 seconds after a supersede, so the
+ replacement summary can finish instead of being re-requested.
+- A supersede is announced once per burst at info severity: `Previous
+ background summary was superseded by a newer compaction request;
+ re-summarising.` That line is normal, not a failure. The extension still
+ issues exactly one fresh host `compact()` call for the replacement, and
+ abort-shaped outcomes never reach the warning or error channel.
+- Abort detection covers the bare host forms (`Operation aborted`, `Operation
+ was aborted`, `This operation was aborted`) and structured non-`Error`
+ rejections.
+
+A red `Operation aborted` block over an in-flight tool call is different: in
+the installed host it is a **tool execution** rejection raised when the turn's
+abort signal fires, and the only compaction path that aborts a live turn is
+blocking `compact()` (`await this.abort()`). Interactive `/compact` uses the
+non-destructive background path, so it does not abort a running turn. This
+extension never calls blocking compaction - every `ctx.compact(` call site
+passes `background: true` - so that case comes from a blocking caller outside
+this extension (RPC/SDK manual compaction) or from a user abort, and cannot be
+prevented here (ADR-0001). Use the background/proactive path, or wait for the
+turn to end, when you do not want a turn aborted.
+
 ## Troubleshooting the compaction cascade
 
 A real incident produced this sequence. Each line has a different cause and

@@ -24,7 +24,7 @@ import { planSummariser, type SummariserPlan, sameModel } from "./effective.ts";
 import { capabilityProviderName, classifyCompactionError, isAbortError } from "./errors.ts";
 import { readHostCompactionModel } from "./host-setting.ts";
 import { awaitFlightOutcome, type CompactionFlight, dropDeadFlight, flightKey, flightKind } from "./inflight.ts";
-import { settleProactive } from "./proactive.ts";
+import { SUPERSEDE_COOLDOWN_MS, settleProactive } from "./proactive.ts";
 import {
 	flattenTranscript,
 	isScaleDownStreamingRejection,
@@ -141,6 +141,26 @@ function findRefModel(registry: ModelRegistry, ref: string): Model<Api> | undefi
 	return parsed.provider
 		? registry.find(parsed.provider, parsed.modelId)
 		: registry.getAll().find((model) => model.id === parsed.modelId);
+}
+
+/** Wording of the single supersede notice (ADR-0014). */
+export const SUPERSEDE_NOTICE =
+	"Previous background summary was superseded by a newer compaction request; re-summarising.";
+
+/**
+ * Record that the host discarded one of our live summariser flights in favour
+ * of a newer compaction request (ADR-0014, R-SUMMODEL-038).
+ *
+ * The cooldown always starts; the info notice is emitted once per burst so a
+ * supersede reads as one event instead of a failure. A user-initiated abort is
+ * silent and must never reach this helper (R-SUMMODEL-009/036).
+ */
+function recordSupersede(session: SummariserSession, ctx: ExtensionContext, now: number = Date.now()): void {
+	session.lastSupersedeAt = now;
+	const lastNotice = session.supersedeNotifiedAt;
+	if (lastNotice !== undefined && now - lastNotice < SUPERSEDE_COOLDOWN_MS) return;
+	session.supersedeNotifiedAt = now;
+	ctx.ui.notify(SUPERSEDE_NOTICE, "info");
 }
 
 export interface SessionFallbackInput {
@@ -458,8 +478,12 @@ export async function handleSessionBeforeCompact(
 			if (outcome.status === "aborted") {
 				// The owner died, but this waiter's signal is still live: drop the
 				// dead flight and issue a fresh call rather than cancelling a
-				// compaction the host still wants (R-SUMMODEL-025).
+				// compaction the host still wants (R-SUMMODEL-025). This is a
+				// supersede — the host discarded work in progress because a newer
+				// request arrived — so start the proactive cooldown and say so once
+				// (R-SUMMODEL-038, ADR-0014).
 				debugLog(`hook: flight ${active.key} owner aborted; waiter retrying fresh`);
+				recordSupersede(session, ctx);
 				await dropDeadFlight(session);
 				continue;
 			}

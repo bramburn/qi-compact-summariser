@@ -17,7 +17,8 @@
 
 export type CompactionErrorClass = "abort" | "transient" | "capability" | "billing" | "request" | "length" | "other";
 
-const ABORT = /\bAbortError\b|operation was aborted|request was aborted|was aborted|aborted\b|compaction cancelled/i;
+const ABORT =
+	/\bAbortError\b|operation (?:was )?aborted|request was aborted|was aborted|aborted\b|compaction cancelled/i;
 const CAPABILITY =
 	/\b4\d\d\b[^\n]*tool (calls|messages)|tool (calls|messages)[^\n]*not supported|\b400\b[^\n]*stream(?:ing)?[^\n]*(?:not\s+supported|unsupported|reject|disallow)|stream(?:ing)?[^\n]*(?:not\s+supported|unsupported|reject|disallow)[^\n]*\b400\b/i;
 const BILLING = /\b402\b|insufficient (?:credit|credits|balance|quota)|payment required/i;
@@ -34,22 +35,29 @@ function errorText(error: unknown): string {
  * Total abort detection over wrapped and cause-chained errors.
  *
  * Fetch/undici aborts surface as `DOMException` with `name === "AbortError"`,
- * as a plain `Error("Summarization failed: The operation was aborted.")`, or
- * wrapped around either in `cause`. Abort is a cancellation, not a provider
- * failure, so detection must walk the chain and terminate on cycles.
+ * as a plain `Error("Summarization failed: The operation was aborted.")`, as
+ * the host tool layer's bare `Error("Operation aborted")`, or wrapped around
+ * any of those in `cause`. Abort is a cancellation, not a provider failure, so
+ * detection must walk the chain and terminate on cycles.
+ *
+ * The walk is not limited to `Error` instances: a provider or transport may
+ * reject with a plain object carrying `name`/`code`/`message` (a structured
+ * rejection is still an abort).
  */
 export function isAbortError(error: unknown): boolean {
 	const seen = new Set<unknown>();
 	let current: unknown = error;
-	while (current instanceof Error && !seen.has(current)) {
+	while (current !== undefined && current !== null && !seen.has(current)) {
 		seen.add(current);
-		if (current.name === "AbortError" || current.name === "CompactionAbortedError") return true;
-		const code = (current as { code?: unknown }).code;
-		if (code === "aborted" || code === "ABORT_ERR") return true;
-		if (ABORT.test(current.message)) return true;
-		current = (current as { cause?: unknown }).cause;
+		if (typeof current === "string") return ABORT.test(current);
+		if (typeof current !== "object") return false;
+		const shaped = current as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+		if (shaped.name === "AbortError" || shaped.name === "CompactionAbortedError") return true;
+		if (shaped.code === "aborted" || shaped.code === "ABORT_ERR" || shaped.code === "ABORTED") return true;
+		if (typeof shaped.message === "string" && ABORT.test(shaped.message)) return true;
+		current = shaped.cause;
 	}
-	return typeof current === "string" && ABORT.test(current);
+	return false;
 }
 
 export function classifyCompactionError(error: unknown): CompactionErrorClass {

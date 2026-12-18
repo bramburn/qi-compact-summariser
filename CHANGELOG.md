@@ -41,6 +41,43 @@
  inner `finish_reason: "length"` guard remain the single parser and truncation
  check.
 
+- **Background compaction no longer destroys its own replacement
+ (ADR-0014, R-SUMMODEL-038).** The host discards any in-flight background
+ summarisation when a newer compaction request arrives
+ (`compactInBackground()` and blocking `compact()` both start with
+ `_abortBackgroundCompaction()`, as do the host's own threshold and overflow
+ auto-compaction). The host guards its own threshold launcher against
+ double-launching, but an extension cannot observe that background state, so
+ the proactive watcher re-requested the summary at the next turn end,
+ discarding a nearly-finished high-token summary and re-racing the same
+ window until one compaction failed. The proactive trigger is now inert while
+ an extension flight or pending proactive request is live and for 60 seconds
+ after a supersede. This is the "Background compaction discarded" cycle.
+- A supersede is recorded on the session and announced once per burst at
+ `info` severity: "Previous background summary was superseded by a newer
+ compaction request; re-summarising." It still issues exactly one fresh host
+ `compact()` call, and abort-shaped outcomes never reach the warning or error
+ channel.
+- Abort detection now recognises the bare host forms `Operation aborted`,
+ `Operation was aborted`, and `This operation was aborted`, plus structured
+ non-`Error` rejections carrying `name`/`code`/`message`, without changing
+ which messages classify as transient, capability, length, billing, or
+ request.
+- Pin-down verdict for the red `Operation aborted` box (ADR-0014 Context): in
+ the installed host that string is only produced by the tool layer when the
+ turn's abort signal fires, and the only compaction path that aborts a live
+ turn is blocking `compact()`. Interactive `/compact` uses
+ `compactInBackground()`, and every `ctx.compact(` call site in this extension
+ passes `background: true`, so the turn abort is not extension-caused and
+ cannot be prevented from this repository (ADR-0001). README documents the
+ distinction and the non-destructive path.
+- `test/proactive-supersede.test.ts` covers inertness while a flight or
+ proactive wait is live, the cooldown window, one notice per supersede burst,
+ the single replacement call, silent waiter-signal aborts, and the proactive
+ cooldown on a host discard. No changed expectations in existing tests other
+ than the new abort rows in `test/errors.test.ts`; no state-schema change
+ (still v4), no migration required.
+
 ## [0.9.2] - 2026-12-07
 
 ### Fixed

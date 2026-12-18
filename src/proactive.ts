@@ -36,6 +36,17 @@ export const MAX_THRESHOLD = 0.95;
  * bounded (ADR-0008).
  */
 export const PROACTIVE_READY_TIMEOUT_MS = 2_000;
+/**
+ * How long the proactive trigger stays inert after a supersede (ADR-0014).
+ *
+ * The host discards any in-flight background summarisation when a newer
+ * compaction request arrives (`compactInBackground()` and `compact()` both
+ * start with `_abortBackgroundCompaction()`), and it also does so from its own
+ * threshold/overflow auto-compaction path. Re-triggering immediately at the
+ * next `turn_end` re-requests a summary the host just threw away and can loop
+ * until a compaction fails; a cooldown lets the replacement run to completion.
+ */
+export const SUPERSEDE_COOLDOWN_MS = 60_000;
 
 export type Threshold = number | "off";
 
@@ -83,19 +94,49 @@ export function settleProactive(session: SummariserSession): void {
 /** Host messages that mean "there was nothing to do", not a failure. */
 const HOST_SKIP = /Nothing to compact|Already compacted|nothing to summarize|no valid cut point/i;
 
+/** Abort-shaped outcomes are cancellations, never provider failures. */
+function isAbortShaped(error: unknown): boolean {
+	return isAbortError(error) || classifyCompactionError(error) === "abort";
+}
+
 function isSilentProactiveError(error: unknown): boolean {
-	if (isAbortError(error) || classifyCompactionError(error) === "abort") return true;
+	if (isAbortShaped(error)) return true;
 	const message = error instanceof Error ? error.message : String(error);
 	return HOST_SKIP.test(message);
 }
 
 /**
+ * Start the supersede cooldown (ADR-0014). Called when we can tell the host
+ * discarded our own summariser flight, so the proactive trigger cannot
+ * immediately request the work again.
+ */
+export function markSupersede(session: SummariserSession, now: number = Date.now()): void {
+	session.lastSupersedeAt = now;
+}
+
+/** True while the supersede cooldown still applies (ADR-0014). */
+export function inSupersedeCooldown(session: SummariserSession, now: number = Date.now()): boolean {
+	const last = session.lastSupersedeAt;
+	return last !== undefined && now - last < SUPERSEDE_COOLDOWN_MS;
+}
+
+/**
  * `ctx.compact({ background: true, onError })` handler. Aborts (including a
- * watcher flight superseded by a manual `/compact`) and the host's typed-skip
- * messages are silent no-ops: no warning, no retry, no capability block
- * (R-SUMMODEL-009/022, ADR-0012).
+ * watcher flight superseded by a manual `/compact`, or by the host's own
+ * threshold/overflow auto-compaction) and the host's typed-skip messages are
+ * silent no-ops: no warning, no retry, no capability block
+ * (R-SUMMODEL-009/022/038, ADR-0012/0014).
+ *
+ * A silent abort that lands while our own flight is live means the host
+ * discarded work in progress, so the supersede cooldown starts here too; the
+ * notice itself is emitted once from the flight/waiter path in `summarise.ts`.
  */
 export function handleProactiveCompactError(session: SummariserSession, error: unknown): void {
+	const abortShaped = isAbortShaped(error);
+	if (abortShaped && session.flight !== undefined) {
+		markSupersede(session);
+		debugLog("proactive: host discarded our flight; supersede cooldown started");
+	}
 	if (isSilentProactiveError(error)) {
 		debugLog("proactive: background compaction ended silently (abort or host skip)");
 	} else {
@@ -126,7 +167,13 @@ export async function handleTurnEnd(
 	try {
 		const threshold = resolveThreshold(deps.env, session.proactiveThreshold);
 		if (threshold === "off") return;
+		// An extension flight or a not-yet-started proactive request already covers
+		// this window; a request now would make the host discard it
+		// (R-SUMMODEL-038, ADR-0014).
 		if (session.flight || session.proactiveWait) return;
+		// The host just discarded a summary of ours: let the replacement settle
+		// instead of re-requesting the same work.
+		if (inSupersedeCooldown(session)) return;
 
 		const usage = ctx.getContextUsage();
 		if (!usage) return;

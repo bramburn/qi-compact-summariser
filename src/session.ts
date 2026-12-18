@@ -55,6 +55,14 @@ export interface SummariserSession {
 	proactiveWait?: { promise: Promise<void>; resolve: () => void };
 	/** Usage ratio of the last proactive notice, for the 5-point band. */
 	proactiveNotifiedAt?: number;
+	/**
+	 * When the host last discarded one of our summariser flights in favour of a
+	 * newer compaction request (ADR-0014). Gates the proactive trigger for
+	 * `SUPERSEDE_COOLDOWN_MS`; never persisted.
+	 */
+	lastSupersedeAt?: number;
+	/** Supersede notice already shown in the current burst (ADR-0014). */
+	supersedeNotifiedAt?: number;
 	/** Persisted proactive threshold (state v3); env overrides it. */
 	proactiveThreshold?: number;
 }

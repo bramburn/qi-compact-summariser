@@ -457,6 +457,10 @@ Acceptance criteria:
 - AC4: The notification names the usage percentage and the effective summariser
   ref.
 
+Status: amended by ADR-0014 (R-SUMMODEL-038). The trigger is also inert while
+an extension flight or a pending proactive request is live, and during the
+supersede cooldown, so it cannot discard a summary the host is still producing.
+
 Source: ADR 0008.
 
 ## R-SUMMODEL-023: Turn gate during a summariser flight
@@ -868,3 +872,56 @@ Acceptance criteria:
   falls back to the session model with exactly one warning.
 
 Source: ADR-0013.
+
+## R-SUMMODEL-038: Supersede-safe background compaction
+
+Priority: must
+
+Statement: The host discards any in-flight background summarisation when a
+newer compaction request arrives - `compactInBackground()` and blocking
+`compact()` both begin with `_abortBackgroundCompaction()`, and so do the
+host's own threshold and overflow auto-compaction paths. The host's internal
+threshold launcher guards against double-launch, but an extension cannot
+observe that background state, so the extension's own proactive trigger must
+provide the equivalent guard itself. The proactive trigger is inert while an
+extension flight or a pending proactive request is live, and for a cooldown
+window after a supersede. A supersede (an aborted owner whose waiter signal is
+still live) is recorded on the session, announced once per burst at `info`
+severity, and still yields exactly one fresh host compaction call. Abort
+detection covers the bare `Operation aborted` variants and structured
+(non-`Error`) rejections, and an abort-shaped outcome never reaches the
+error/warning channel.
+
+Acceptance criteria:
+
+- AC1: `handleTurnEnd` requests nothing and notifies nothing while
+ `session.flight` is set, while `session.proactiveWait` is set, and while
+ `Date.now() - session.lastSupersedeAt < SUPERSEDE_COOLDOWN_MS` (60s); it fires
+ normally once the window has elapsed and every pre-existing inert condition
+ (no selection, non-adapter qi setting, `off`, capability-blocked,
+ direct-route-unadapted, below threshold, notification band) is unchanged.
+- AC2: In the waiter branch where the owner aborted and the waiter signal is
+ still live, `session.lastSupersedeAt` is set before the dead flight is
+ dropped, exactly one `info` notice (`Previous background summary was
+ superseded by a newer compaction request; re-summarising.`) is emitted across
+ a burst of supersedes inside the window, and the waiter issues exactly one
+ fresh `compact()` call.
+- AC3: A user-initiated abort (waiter signal aborted, or entry signal already
+ aborted) emits no supersede notice, sets no `lastSupersedeAt`, and returns
+ `{ cancel: true }` silently.
+- AC4: `handleProactiveCompactError` with an abort-shaped error while
+ `session.flight` is defined sets `lastSupersedeAt` and settles silently
+ (no notification, no throw).
+- AC5: An abort-shaped error with no live extension flight (for example a host
+ typed skip) sets no cooldown and still notifies nothing.
+- AC6: `isAbortError` recognises `Operation aborted`, `Operation was aborted`,
+ `This operation was aborted`, the `AbortError`/`CompactionAbortedError` names,
+ the `aborted`/`ABORT_ERR`/`ABORTED` codes, structured non-`Error` rejections,
+ and cause chains, while `error code: 504`, `400 Bad Request`, and length
+ messages stay non-abort; classification order (abort, then capability, then
+ the rest) is unchanged.
+- AC7: Every `ctx.compact(` call site in this repository passes
+ `background: true`; the extension never invokes blocking compaction, so it
+ cannot abort a live turn.
+
+Source: ADR-0014.

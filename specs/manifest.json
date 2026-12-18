@@ -78,7 +78,8 @@
         "ADR-0010",
         "ADR-0011",
         "ADR-0012",
-        "ADR-0013"
+        "ADR-0013",
+  "ADR-0014"
       ]
     },
     {
@@ -120,8 +121,15 @@
       "id": "ADR-0013",
       "type": "adr",
       "path": "specs/adr/0013-direct-route-nonstreaming-transport.md",
-      "title": "Non-streaming transport for the ScaleDown direct route",
-      "status": "accepted"
-    }
+       "title": "Non-streaming transport for the ScaleDown direct route",
+ "status": "accepted"
+ },
+ {
+ "id": "ADR-0014",
+ "type": "adr",
+ "path": "specs/adr/0014-supersede-safe-background-compaction.md",
+ "title": "Supersede-safe background compaction",
+ "status": "accepted"
+ }
   ]
 }

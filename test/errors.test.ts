@@ -8,6 +8,8 @@ describe("classifyCompactionError", () => {
 	it.each([
 		["This operation was aborted", "abort"],
 		["Summarization failed: The operation was aborted.", "abort"],
+		["Operation aborted", "abort"],
+		["Operation was aborted", "abort"],
 		["AbortError: The user aborted a request.", "abort"],
 		[SCALEDOWN_400, "capability"],
 		["400: tool messages are not supported", "capability"],
@@ -62,6 +64,18 @@ describe("isAbortError", () => {
 		const second = new Error("second", { cause: first });
 		(first as Error & { cause?: unknown }).cause = second;
 		expect(isAbortError(first)).toBe(false);
+	});
+
+	it("detects the host tool layer's bare abort message", () => {
+		expect(isAbortError(new Error("Operation aborted"))).toBe(true);
+		expect(isAbortError(new Error("Operation was aborted"))).toBe(true);
+	});
+
+	it("detects structured (non-Error) abort rejections", () => {
+		expect(isAbortError({ name: "AbortError", message: "stopped" })).toBe(true);
+		expect(isAbortError({ code: "ABORTED", message: "stopped" })).toBe(true);
+		expect(isAbortError({ message: "Operation aborted" })).toBe(true);
+		expect(isAbortError({ message: "boom" })).toBe(false);
 	});
 
 	it("detects abort strings", () => {
