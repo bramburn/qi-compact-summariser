@@ -34,6 +34,11 @@ export interface SummariserSession {
 	/** In-flight extension compaction, if any (R-SUMMODEL-019, ADR-0006). */
 	flight?: CompactionFlight;
 	/**
+	 * Providers whose ScaleDown direct non-streaming transport was registered
+	 * (ADR-0013). Direct refs from other providers keep the R-SUMMODEL-035 guard.
+	 */
+	scaledownTransportProviders: Set<string>;
+	/**
 	 * Summariser refs that rejected tool messages with a permanent 4xx
 	 * (R-SUMMODEL-024). The extension abstains for these for the rest of the
 	 * session so qi's built-in compaction can recover.
@@ -55,7 +60,12 @@ export interface SummariserSession {
 }
 
 export function createSummariserSession(): SummariserSession {
-	return { candidates: [], warnedRefs: new Set(), capabilityBlockedRefs: new Set() };
+	return {
+		candidates: [],
+		warnedRefs: new Set(),
+		capabilityBlockedRefs: new Set(),
+		scaledownTransportProviders: new Set(),
+	};
 }
 
 function describeError(error: unknown): string {

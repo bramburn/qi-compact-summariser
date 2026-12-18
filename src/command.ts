@@ -30,6 +30,7 @@ import { readHostCompactionModel, writeHostCompactionModel } from "./host-settin
 import { ModelPickerComponent } from "./picker.ts";
 import {
 	isScaleDownSummariser,
+	isUnadaptedScaleDownDirect,
 	isUnsupportedScaleDownDirect,
 	resolveScaleDownBudget,
 	resolveScaleDownGatewayChunkTokens,
@@ -111,7 +112,7 @@ function notifyPersistFailureOnce(ctx: ExtensionContext, session: SummariserSess
 
 function refreshCandidates(ctx: ExtensionContext, session: SummariserSession): Candidate[] {
 	session.registry = ctx.modelRegistry;
-	session.candidates = collectCandidates(ctx.modelRegistry);
+	session.candidates = collectCandidates(ctx.modelRegistry, session.scaledownTransportProviders);
 	return session.candidates;
 }
 
@@ -328,9 +329,10 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 		return;
 	}
 
-	// The direct API cannot stream, and qi always streams compaction (W-40), so
-	// persisting it would only break overflow recovery (ADR-0011).
-	if (isUnsupportedScaleDownDirect(model)) {
+	// The direct API cannot stream (W-40). ADR-0013 adapts it with a registered
+	// non-streaming transport; only unadapted providers keep the selection guard.
+	const directAdapted = session.scaledownTransportProviders.has(model.provider);
+	if (isUnadaptedScaleDownDirect(model, session.scaledownTransportProviders)) {
 		const suggestion = findScaleDownGatewayRef(ctx, session) ?? "openrouter/scaledown/summarize";
 		notify(
 			ctx,
@@ -375,9 +377,10 @@ async function selectCandidate(ctx: ExtensionContext, session: SummariserSession
 		current && model.maxTokens <= current.maxTokens
 			? ` Warning: its output budget (${formatTokens(model.maxTokens)}) does not exceed the session model's (${formatTokens(current.maxTokens)}).`
 			: "";
+	const transportNote = directAdapted ? " Direct route uses the non-streaming transport (ADR-0013)." : "";
 	notify(
 		ctx,
-		`Compaction model set to ${ref} in qi settings (global) — applies to all sessions; running sessions pick it up after /reload or restart. Context ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, budget ${budget}.${warning}`,
+		`Compaction model set to ${ref} in qi settings (global) — applies to all sessions; running sessions pick it up after /reload or restart. Context ${formatTokens(model.contextWindow)}, out ${formatTokens(model.maxTokens)}, budget ${budget}.${warning}${transportNote}`,
 		"info",
 	);
 }
@@ -394,10 +397,14 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 	if (hostRef) {
 		const hostModel = resolveHostModel(ctx, hostRef);
 		if (hostModel && isUnsupportedScaleDownDirect(hostModel)) {
-			level = "warning";
-			lines.push(
-				"Warning: this ScaleDown model is on the direct API, which rejects streaming; compaction will use the session model instead. Prefer /compact-model openrouter/scaledown/summarize, or /compact-model clear.",
-			);
+			if (session.scaledownTransportProviders.has(hostModel.provider)) {
+				lines.push("Direct route: non-streaming transport registered; compaction can use this model.");
+			} else {
+				level = "warning";
+				lines.push(
+					"Warning: this ScaleDown model is on the direct API, which rejects streaming; compaction will use the session model instead. Prefer /compact-model openrouter/scaledown/summarize, or /compact-model clear.",
+				);
+			}
 		}
 	}
 	if (envRaw) {
@@ -422,6 +429,16 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 			lines.push(
 				`ScaleDown gateway chunk target: ${resolveScaleDownGatewayChunkTokens(plan.model)} input tokens/chunk (QI_SCALEDOWN_CHUNK_TOKENS to override); summarises only the active un-compacted working window.`,
 			);
+		}
+		if (isScaleDownSummariser(plan.model) && scaleDownRoute(plan.model) === "direct") {
+			if (session.scaledownTransportProviders.has(plan.model.provider)) {
+				lines.push("ScaleDown direct route: non-streaming transport active.");
+			} else {
+				level = "warning";
+				lines.push(
+					"ScaleDown direct route has no registered non-streaming transport; compaction will fall back to the session model.",
+				);
+			}
 		}
 	} else if (hostRef) {
 		lines.push(`Effective: ${hostRef} (qi built-in compaction)`);
@@ -478,10 +495,10 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	const started = Date.now();
 	const now = Date.now();
 	const scaleDown = isScaleDownSummariser(model);
-	if (scaleDown && scaleDownRoute(model) === "direct") {
+	if (scaleDown && scaleDownRoute(model) === "direct" && !session.scaledownTransportProviders.has(model.provider)) {
 		notify(
 			ctx,
-			`${ref} is on ScaleDown's direct API, which rejects streaming requests; qi always streams compaction. The probe would fail with a bare 400. Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
+			`${ref} is on ScaleDown's direct API, which rejects streaming requests; qi always streams compaction. The probe would fail with a bare 400. Re-select it with /compact-model to register the non-streaming transport, or use the OpenRouter route (openrouter/scaledown/summarize).`,
 			"warning",
 		);
 		return;

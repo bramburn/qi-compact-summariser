@@ -135,6 +135,59 @@ describe("ScaleDown request shaping", () => {
 		expect(warnings[0]?.message).toContain("Falling back to session model session-provider/session-model");
 	});
 
+	it("uses the non-streaming transport for an adapted direct route", async () => {
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
+		const { context } = setup();
+		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
+		const session = createSummariserSession();
+		session.scaledownTransportProviders.add(directScaleDown.provider);
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			session,
+		);
+
+		expect(compactMock).toHaveBeenCalledTimes(1);
+		const [prep, model, , , , , thinking, streamFn, , , , , summaryMaxTokens] = lastCall();
+		expect(model).toMatchObject({ provider: "scaledown", id: "summarize-1", maxTokens: 1_000 });
+		expect(thinking).toBe("off");
+		expect(summaryMaxTokens).toBe(1_000);
+		expect(typeof streamFn).toBe("function");
+		const shaped = prep as unknown as {
+			messagesToSummarize: { role: string }[];
+			turnPrefixMessages: unknown[];
+			isSplitTurn: boolean;
+		};
+		expect(shaped.messagesToSummarize).toHaveLength(1);
+		expect(shaped.messagesToSummarize[0]?.role).toBe("user");
+		expect(shaped.turnPrefixMessages).toEqual([]);
+		expect(shaped.isSplitTurn).toBe(false);
+		expect(result?.compaction?.summary).toContain("off-by-one error");
+		expect(session.capabilityBlockedRefs.size).toBe(0);
+	});
+
+	it("still falls back to the session model when an adapted direct call genuinely fails", async () => {
+		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: error code: 504"));
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("session summary"));
+		const session = createSummariserSession();
+		session.scaledownTransportProviders.add(directScaleDown.provider);
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			session,
+		);
+
+		expect(compactMock).toHaveBeenCalledTimes(2);
+		const [, fallbackModel] = lastCall();
+		expect(fallbackModel).toBe(sessionModel);
+		expect(result?.compaction?.summary).toBe("session summary");
+		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
+	});
+
 	it("keeps the registry-advertised gateway budget instead of clamping to 1000", async () => {
 		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();

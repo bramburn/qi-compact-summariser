@@ -203,18 +203,22 @@ hard-caps its output. The extension ships a documented adapter (ADR-0009) so
 selecting it no longer produces
 `400: Tool calls and tool messages are not supported`.
 
-> **Use the OpenRouter route.** ScaleDown's **direct** API rejects streaming
-> (`400 Streaming is not supported for this model`), and qi ≥ 0.85 always
-> streams compaction requests. `/compact-model` therefore refuses to write a
-> direct ref to qi's settings and names the gateway route instead. If a direct
-> ref is already persisted, `status` warns, proactive compaction stays inert,
-> and compaction recovers with the session model instead of failing.
+> **The direct route works via a non-streaming transport (ADR-0013).**
+> ScaleDown's **direct** API rejects streaming
+> (`400 Streaming is not supported for this model`), while qi always streams
+> compaction. The extension registers a `streamSimple` transport for every
+> direct-route ScaleDown provider and supplies it to `compact()` as `streamFn`:
+> one non-streaming HTTP request, replayed to the host as synthetic stream
+> events. Selection, `status`, `/compact-model test`, and proactive compaction
+> all work on the direct route. If registration fails (for example the provider
+> has no auth), that provider keeps the old behaviour: selection is refused,
+> `status` warns, and compaction recovers with the session model.
 
 ### Routes and output budgets
 
 | Route | baseUrl | Advertised output | Effective budget | Works on qi ≥ 0.85 |
 | --- | --- | --- | --- | --- |
-| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 | no - rejects streaming |
+| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 | yes - extension registers a non-streaming transport |
 | OpenRouter / Kilo | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) | yes |
 
 The registry's `maxTokens` is an upper bound: the adapter never raises it, and
@@ -222,19 +226,21 @@ only lowers it for the direct route's documented cap. A gateway's advertised
 limit is not a guarantee, so the **inner `finish_reason` in ScaleDown's JSON
 envelope** is always the authoritative truncation signal.
 
-**Recommendation:** use the OpenRouter route for compaction. Besides being the
-only route that works with qi's streaming compaction, its 4x budget means richer
-summaries and fewer short truncations; you opt in by adding the model with
-`maxTokens: 4000` as shown in "A model you expect is not listed".
+**Recommendation:** the OpenRouter route remains the easiest choice because its
+4x budget means richer summaries and fewer short truncations; you opt in by
+adding the model with `maxTokens: 4000` as shown in "A model you expect is not
+listed". The direct route is now functional too, with its 1000-token cap
+enforced by the transport.
 
 ### Setup
 
 The model must be registered with qi, because qi's OpenRouter catalog drops
 models that cannot drive tools (ADR-0001). Add it to
 `~/.qi/agent/models.json` (OpenRouter example above). A direct provider pointing
-at `https://api.scaledown.ai/v1` can be registered, but see the streaming
-incompatibility above. Auth uses the host's normal credential flow (`x-api-key`
-or `Authorization: Bearer` both work for ScaleDown), then select it:
+at `https://api.scaledown.ai/v1` is supported by the non-streaming transport; it
+needs a resolvable API key so the transport can be registered. Auth uses the
+host's normal credential flow (`x-api-key` or `Authorization: Bearer` both work
+for ScaleDown), then select it:
 
 ```
 /compact-model scaledown/summarize     # OpenRouter route, 4000 tokens
@@ -244,7 +250,8 @@ or `Authorization: Bearer` both work for ScaleDown), then select it:
 ### What the adapter does
 
 - Renders the transcript as plain text with no `tool`/`toolResult` roles. The
- **direct** route uses one role-labelled user message (and is blocked anyway);
+ **direct** route uses one role-labelled user message; its transport sends
+ `model`, `messages`, and `max_tokens` only (no `stream`, no tools);
  the **gateway** route keeps per-message boundaries, segments oversized
  messages, and lets the host map-reduce ~48k-token chunks.
 - Clamps the output budget route-aware and clears unsupported sampling
@@ -262,8 +269,8 @@ or `Authorization: Bearer` both work for ScaleDown), then select it:
 The gateway advertises 4000 output tokens and the direct API hard-caps at 1000.
 Both are shown in the picker and the probe reports the effective budget.
 ScaleDown offers a higher direct limit on request (neal@scaledown.ai); the
-OpenRouter route already provides 4000 and is the only usable route on qi
-builds that stream compaction.
+OpenRouter route already provides 4000 without a transport. The direct
+transport never sends more than 1000 `max_tokens`, whatever the caller asks.
 
 ### Large sessions and the gateway chunker
 
@@ -284,7 +291,8 @@ only grows. Sending a 1M+ token span as one request is what produces a gateway
  [16000, registry ceiling]). This is request shaping only: the extension never
  chunks, retries, or calls the provider itself.
 - It never raises the window, and the original preparation is never mutated.
- The direct route keeps the single-message flatten and stays blocked.
+ The direct route keeps the single-message flatten and is handled by the
+ non-streaming transport.
 
 The first compaction of an already-huge session is therefore several sequential
 gateway requests (slow), and each chunk's summary must fit the 4k output budget.
@@ -314,10 +322,10 @@ fallback call.
 | --- | --- | --- |
 | 400 "no input text" | Flattening produced nothing | Prevented before the call (silent abstain) |
 | 402 | Insufficient credits | One warning; built-in compaction takes over |
-| 400 "Streaming is not supported" | Direct API rejects qi's streaming request | One warning naming the OpenRouter route; the ref is blocked for the session |
+| 400 "Streaming is not supported" | The non-streaming transport was bypassed | One capability warning naming `/compact-model` re-selection (or the OpenRouter route); the ref is blocked for the session |
 | 422 | Malformed request body | One warning naming a compatibility problem |
 | 500 / 504 | Inference unavailable / timeout | One transient warning with the span size, chunk target, and the unsticking recipe; recovers with the session model when the host ref is ScaleDown (R-SUMMODEL-021/035) |
-| 400 streaming (direct route) | ScaleDown direct rejects qi's streaming request | Refused at selection; an already-persisted ref recovers with the session model |
+| 400 streaming (unadapted direct route) | ScaleDown direct rejects qi's streaming request | Refused at selection; an already-persisted ref recovers with the session model |
 | Inner `finish_reason: "length"` | Summary hit the cap | One warning; the summary is **not** persisted |
 
 ## What gets summarised (active working window vs raw history)

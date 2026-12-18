@@ -14,6 +14,7 @@ import type { ExtensionAPI } from "@bramburn/qi-coding-agent";
 import { collectCandidates } from "./src/candidates.ts";
 import { getArgumentCompletions, handleCompactModelCommand } from "./src/command.ts";
 import { handleTurnEnd, handleTurnStart, settleProactive } from "./src/proactive.ts";
+import { registerScaleDownDirectTransport } from "./src/scaledown-stream.ts";
 import { createSummariserSession, hydrateSessionState } from "./src/session.ts";
 import { handleSessionBeforeCompact } from "./src/summarise.ts";
 
@@ -24,7 +25,11 @@ export default function qiCompactSummariser(qi: ExtensionAPI): void {
 		// Cache the registry snapshot so argument completions, which receive no
 		// context, can list candidates.
 		session.registry = ctx.modelRegistry;
-		session.candidates = collectCandidates(ctx.modelRegistry);
+		// ADR-0013: adapt direct-route providers before annotating candidates or
+		// accepting a selection. Registration is idempotent and never throws.
+		const adapted = registerScaleDownDirectTransport(qi, ctx.modelRegistry);
+		session.scaledownTransportProviders = adapted;
+		session.candidates = collectCandidates(ctx.modelRegistry, adapted);
 		// Disk is the source of truth across sessions (ADR-0007).
 		await hydrateSessionState(session, ctx);
 	});
