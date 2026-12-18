@@ -122,6 +122,10 @@ Priority: must
 Statement: The hook calls the host's exported `compact()` with the selected
 model rather than reimplementing summarisation.
 
+Status note (ADR-0013): amended. A provider *transport* adapter
+(`streamSimple`/`streamFn`) is permitted; chunking, retry, budget clamping, and
+summarisation remain host-owned.
+
 Acceptance criteria:
 
 - The extension contains no chunking, budget-clamping, or retry logic.
@@ -758,6 +762,10 @@ Source: ADR-0011.
 
 Priority: must
 
+Status note (ADR-0013): superseded in part. The refusal and inertness below apply
+only to direct-route providers whose non-streaming transport was not
+registered; adapted providers may be selected and used.
+
 Statement: `/compact-model` never writes a direct-route ScaleDown ref
 (`api.scaledown.ai`) to qi's settings, because qi always streams and ScaleDown
 direct rejects streaming (W-40). Candidate rows and `status` surface the
@@ -815,3 +823,48 @@ Acceptance criteria:
  are silent, and an aborted watcher flight does not remain in `session.flight`.
 
 Source: ADR-0012, R-SUMMODEL-009, R-SUMMODEL-025.
+
+## R-SUMMODEL-037: Direct-route non-streaming transport
+
+Priority: must
+
+Statement: The extension registers a non-streaming transport for every
+direct-route ScaleDown provider and supplies it to the host's `compact()` as
+`streamFn`. The transport performs one non-streaming request (`stream` omitted,
+`max_tokens <= 1000`, no tools, no sampling params), replays the result as
+synthetic assistant-message events, and passes the response envelope through
+verbatim to the existing unwrap/guard. Registration is idempotent, occurs on
+every `session_start`, and never throws.
+
+Acceptance criteria:
+
+- AC1: The request body has no `stream`, `tools`, or sampling-parameter field;
+  `max_tokens` is at most 1000 even when the caller/model advertise more; an
+  `Authorization: Bearer` header is sent when an API key is available.
+- AC2: A documented envelope is emitted verbatim as one text block with event
+  order `start -> text_start -> text_delta -> text_end -> done`, and usage maps
+  from `prompt_tokens`/`completion_tokens`.
+- AC3: An outer `finish_reason: "length"` yields `stopReason: "length"`; a
+  malformed body (missing `choices[0].message.content`) yields a request error.
+- AC4: HTTP 402/422/504 responses yield `stopReason: "error"` with a
+  status-prefixed message classified as billing/request/transient.
+- AC5: Pre-aborted and mid-flight-aborted signals yield `stopReason: "aborted"`
+  with `The operation was aborted.` and are classified as abort.
+- AC6: A hung request times out as `request timed out` (transient) and the user
+  signal listener is removed.
+- AC7: An empty transcript makes no request and yields `400: no input text`.
+- AC8: `registerScaleDownDirectTransport` registers each direct provider once
+  with `{ api, streamSimple }` and no `models` override, skips gateway and
+  non-ScaleDown providers, is idempotent, and never throws when registration or
+  enumeration fails.
+- AC9: For an adapted provider, `/compact-model` persists the direct ref,
+  `status` reports the non-streaming transport, the probe runs, the proactive
+  watcher is active, and compaction calls the host once with a single flattened
+  user message and the transport as `streamFn`.
+- AC10: For an unadapted provider, R-SUMMODEL-035 behaviour is unchanged
+  (selection refusal, candidate warning, status warning, inert watcher, silent
+  session-model fallback).
+- AC11: A genuine failure on an adapted direct call (for example a 504) still
+  falls back to the session model with exactly one warning.
+
+Source: ADR-0013.

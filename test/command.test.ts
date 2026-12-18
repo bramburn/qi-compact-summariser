@@ -220,6 +220,16 @@ describe("/compact-model status", () => {
 		expect(notification?.message ?? "").toContain("openrouter/scaledown/summarize");
 	});
 
+	it("reports the non-streaming transport for an adapted direct ref", async () => {
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+		session.scaledownTransportProviders.add("scaledown");
+		seedHost(scaledownDirect.provider, scaledownDirect.id);
+		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
+		const notification = context.notifications[0];
+		expect(notification?.type).toBe("info");
+		expect(notification?.message ?? "").toContain("non-streaming transport");
+	});
+
 	it("notes the per-session settings cache", async () => {
 		const { context, session } = setup();
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
@@ -281,6 +291,16 @@ describe("/compact-model <query>", () => {
 		expect(context.notifications[0]?.message).toContain("rejects streaming");
 		expect(context.notifications[0]?.message).toContain("openrouter/scaledown/summarize");
 		expect(context.notifications[0]?.message).toContain("settings were not changed");
+	});
+
+	it("persists the ScaleDown direct route when its non-streaming transport is adapted", async () => {
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+		session.scaledownTransportProviders.add("scaledown");
+		await handleCompactModelCommand("scaledown/summarize-1", context.ctx as ExtensionCommandContext, session);
+		expect(hostCompactionModel).toEqual({ provider: "scaledown", modelId: "summarize-1" });
+		expect(context.notifications[0]?.type).toBe("info");
+		expect(context.notifications[0]?.message).toContain("in qi settings (global)");
+		expect(context.notifications[0]?.message).toContain("non-streaming transport");
 	});
 
 	it("falls back to a volatile selection when the write fails", async () => {
@@ -585,6 +605,32 @@ describe("/compact-model test on ScaleDown", () => {
 		expect(context.notifications[0]?.type).toBe("warning");
 		expect(context.notifications[0]?.message).toContain("rejects streaming");
 		expect(context.notifications[0]?.message).toContain("openrouter/scaledown/summarize");
+	});
+
+	it("probes an adapted direct route through the non-streaming transport", async () => {
+		seedHost(scaledownDirect.provider, scaledownDirect.id);
+		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+		session.scaledownTransportProviders.add("scaledown");
+		const complete = vi.fn().mockResolvedValue({
+			stopReason: "stop",
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({ summary: "A one-sentence probe summary.", finish_reason: "stop" }),
+				},
+			],
+			usage: { input: 10, output: 3 },
+		});
+		(context.ctx.modelRegistry as unknown as { complete: typeof complete }).complete = complete;
+
+		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
+		const [model, request, options] = complete.mock.calls[0]!;
+		expect(model).toBe(scaledownDirect);
+		expect(options.maxTokens).toBeLessThanOrEqual(1_000);
+		expect((request as { messages: unknown[] }).messages).toHaveLength(1);
+		const notice = context.notifications[0]?.message ?? "";
+		expect(notice).toContain("direct route");
+		expect(notice).toContain("budget 1000");
 	});
 });
 

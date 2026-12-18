@@ -59,11 +59,18 @@ export function outputBudget(model: Model<Api>): number {
 	return isScaleDownSummariser(model) ? resolveScaleDownBudget(model) : model.maxTokens;
 }
 
-/** Build a candidate from any registry model, including one the host selector returned. */
-export function toCandidate(model: Model<Api>): Candidate {
+/**
+ * Build a candidate from any registry model, including one the host selector
+ * returned. `adaptedProviders` are the providers whose non-streaming direct
+ * transport was registered (ADR-0013); their rows advertise the transport
+ * instead of the streaming limitation.
+ */
+export function toCandidate(model: Model<Api>, adaptedProviders?: ReadonlySet<string>): Candidate {
 	const maxTokens = outputBudget(model);
 	const parts = [`ctx ${formatTokens(model.contextWindow)}`, `out ${formatTokens(maxTokens)}`];
-	if (isUnsupportedScaleDownDirect(model)) parts.push("streaming unsupported");
+	if (isUnsupportedScaleDownDirect(model)) {
+		parts.push(adaptedProviders?.has(model.provider) ? "non-streaming transport" : "streaming unsupported");
+	}
 	if (model.reasoning) parts.push("reasoning");
 	return {
 		provider: model.provider,
@@ -83,10 +90,10 @@ export function toCandidate(model: Model<Api>): Candidate {
  * All known models, largest output budget first. Output budget is the number
  * that decides whether a summary truncates, so it leads the ordering.
  */
-export function collectCandidates(registry: ModelRegistry): Candidate[] {
+export function collectCandidates(registry: ModelRegistry, adaptedProviders?: ReadonlySet<string>): Candidate[] {
 	return registry
 		.getAll()
-		.map(toCandidate)
+		.map((model) => toCandidate(model, adaptedProviders))
 		.sort((left, right) => {
 			if (right.maxTokens !== left.maxTokens) return right.maxTokens - left.maxTokens;
 			if (left.provider !== right.provider) return left.provider.localeCompare(right.provider);

@@ -112,9 +112,20 @@ export function shapeScaleDownGatewayModel<T extends ScaleDownModelLike>(
 /**
  * True when the model is ScaleDown reached directly at `api.scaledown.ai`,
  * which rejects the streaming requests qi always sends for compaction (W-40).
+ * Kept for the unadapted case; prefer `isUnadaptedScaleDownDirect()` at call
+ * sites that know whether the non-streaming transport was registered.
  */
 export function isUnsupportedScaleDownDirect(model: ScaleDownModelLike): boolean {
 	return isScaleDownSummariser(model) && scaleDownRoute(model) === "direct";
+}
+
+/**
+ * Direct-route guard after ADR-0013: a direct ref is only unsupported when its
+ * provider has no active non-streaming transport. Adapted providers may be
+ * selected, annotated, tested, and used by the proactive watcher.
+ */
+export function isUnadaptedScaleDownDirect(model: ScaleDownModelLike, adaptedProviders?: ReadonlySet<string>): boolean {
+	return isUnsupportedScaleDownDirect(model) && !adaptedProviders?.has(model.provider ?? "");
 }
 
 /**

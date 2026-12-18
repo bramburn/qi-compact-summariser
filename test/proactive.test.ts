@@ -147,6 +147,22 @@ describe("handleTurnEnd", () => {
 		expect(session.proactiveNotifiedAt).toBeUndefined();
 	});
 
+	it("is active for an adapted ScaleDown direct route", async () => {
+		const direct = fakeModel("scaledown", "summarize-1", { baseUrl: "https://api.scaledown.ai/v1" });
+		const fake = fakeRegistry({ models: [sessionModel, direct] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		const compact = vi.fn();
+		const ctx = context.ctx as unknown as Record<string, unknown>;
+		ctx.compact = compact;
+		ctx.getContextUsage = () => ({ tokens: 80_000, contextWindow: 100_000, percent: 80 });
+		const session = createSummariserSession();
+		session.selection = { provider: direct.provider, modelId: direct.id };
+		session.scaledownTransportProviders.add("scaledown");
+		await handleTurnEnd(context.ctx, session, deps());
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(context.notifications[0]?.message).toContain("scaledown/summarize-1");
+	});
+
 	it("is inert for a capability-blocked ref", async () => {
 		const h = harness();
 		h.session.capabilityBlockedRefs.add("cheap-provider/big-output");

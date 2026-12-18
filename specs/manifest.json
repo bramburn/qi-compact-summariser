@@ -76,8 +76,9 @@
         "ADR-0008",
         "ADR-0009",
         "ADR-0010",
- "ADR-0011",
- "ADR-0012"
+        "ADR-0011",
+        "ADR-0012",
+        "ADR-0013"
       ]
     },
     {
@@ -107,13 +108,20 @@
       "path": "specs/adr/0011-chunk-safe-gateway-and-adapter-fallback.md",
       "title": "Chunk-safe gateway shaping and adapter-failure fallback",
       "status": "accepted"
- },
- {
- "id": "ADR-0012",
- "type": "adr",
- "path": "specs/adr/0012-abort-cancels-host-run.md",
- "title": "Abort cancels the host run",
- "status": "accepted"
- }
+    },
+    {
+      "id": "ADR-0012",
+      "type": "adr",
+      "path": "specs/adr/0012-abort-cancels-host-run.md",
+      "title": "Abort cancels the host run",
+      "status": "accepted"
+    },
+    {
+      "id": "ADR-0013",
+      "type": "adr",
+      "path": "specs/adr/0013-direct-route-nonstreaming-transport.md",
+      "title": "Non-streaming transport for the ScaleDown direct route",
+      "status": "accepted"
+    }
   ]
 }

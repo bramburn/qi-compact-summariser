@@ -18,7 +18,8 @@
 export type CompactionErrorClass = "abort" | "transient" | "capability" | "billing" | "request" | "length" | "other";
 
 const ABORT = /\bAbortError\b|operation was aborted|request was aborted|was aborted|aborted\b|compaction cancelled/i;
-const CAPABILITY = /\b4\d\d\b[^\n]*tool (calls|messages)|tool (calls|messages)[^\n]*not supported/i;
+const CAPABILITY =
+	/\b4\d\d\b[^\n]*tool (calls|messages)|tool (calls|messages)[^\n]*not supported|\b400\b[^\n]*stream(?:ing)?[^\n]*(?:not\s+supported|unsupported|reject|disallow)|stream(?:ing)?[^\n]*(?:not\s+supported|unsupported|reject|disallow)[^\n]*\b400\b/i;
 const BILLING = /\b402\b|insufficient (?:credit|credits|balance|quota)|payment required/i;
 const REQUEST = /\b422\b|invalid request body|malformed (?:request|body)|no input text/i;
 const LENGTH = /hit the token cap|stopReason.*length|summary is incomplete/i;

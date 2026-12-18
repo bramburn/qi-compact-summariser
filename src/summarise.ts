@@ -39,6 +39,7 @@ import {
 	unwrapScaleDownSummary,
 } from "./providers/scaledown.ts";
 import { parseModelRef } from "./resolve.ts";
+import { streamScaleDownDirect } from "./scaledown-stream.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
 
@@ -351,6 +352,7 @@ export async function handleSessionBeforeCompact(
 	let scaleDownBudget: number | undefined;
 	let scaleDownRouteKind: ScaleDownRoute | undefined;
 	let gatewayChunkTokens: number | undefined;
+	let directAdapted = false;
 	if (scaleDown && !blockedAtEntry) {
 		scaleDownBudget = resolveScaleDownBudget(model);
 		scaleDownRouteKind = scaleDownRoute(model);
@@ -374,6 +376,7 @@ export async function handleSessionBeforeCompact(
 				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gateway.preparation.messagesToSummarize.length} chunkTokens=${gatewayChunkTokens}`,
 			);
 		} else {
+			directAdapted = session.scaledownTransportProviders.has(provider);
 			const flattened = flattenTranscript([
 				...event.preparation.messagesToSummarize,
 				...event.preparation.turnPrefixMessages,
@@ -504,9 +507,9 @@ export async function handleSessionBeforeCompact(
 	};
 
 	try {
-		// The direct route cannot work on a streaming host (W-40): block it and
-		// recover with the session model without spending a doomed HTTP request.
-		if (scaleDown && scaleDownRouteKind === "direct") {
+		// Direct route without an ADR-0013 transport: it cannot work on a
+		// streaming host (W-40). Block it and recover without a doomed request.
+		if (scaleDown && scaleDownRouteKind === "direct" && !directAdapted) {
 			session.capabilityBlockedRefs.add(ref);
 			if (!session.warnedCapability) {
 				session.warnedCapability = true;
@@ -537,7 +540,7 @@ export async function handleSessionBeforeCompact(
 			event.customInstructions,
 			event.signal,
 			callThinking,
-			undefined, // streamFn: use the host default
+			directAdapted ? streamScaleDownDirect : undefined,
 			primaryAuth.env,
 			undefined, // retry: use the host default policy
 			undefined, // callbacks
@@ -572,7 +575,9 @@ export async function handleSessionBeforeCompact(
 			if (!session.warnedCapability) {
 				session.warnedCapability = true;
 				ctx.ui.notify(
-					`ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here.${fallbackNote} Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
+					directAdapted
+						? `The non-streaming transport for ${ref} was bypassed and ScaleDown rejected the streaming request (${errorMessage}). Re-select the model with /compact-model to re-register the transport.${fallbackNote}`
+						: `ScaleDown's direct API rejects streaming requests, and qi always streams compaction. ${ref} cannot summarise here.${fallbackNote} Use the OpenRouter route (openrouter/scaledown/summarize) or another model.`,
 					"warning",
 				);
 			}

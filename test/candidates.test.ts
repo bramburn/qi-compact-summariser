@@ -188,4 +188,20 @@ describe("ScaleDown candidate annotation", () => {
 		expect(byRef.get("scaledown/summarize")?.detail).toContain("streaming unsupported");
 		expect(byRef.get("openrouter/scaledown/summarize")?.detail).not.toContain("streaming unsupported");
 	});
+
+	it("advertises the non-streaming transport for an adapted direct provider", () => {
+		const fake = fakeRegistry({
+			models: [
+				fakeModel("scaledown", "summarize", { baseUrl: "https://api.scaledown.ai/v1" }),
+				fakeModel("openrouter", "scaledown/summarize", { baseUrl: "https://openrouter.ai/api/v1" }),
+			],
+		});
+		const adapted = new Set(["scaledown"]);
+		const byRef = new Map(collectCandidates(fake.registry, adapted).map((candidate) => [candidate.ref, candidate]));
+		expect(byRef.get("scaledown/summarize")?.detail).toContain("non-streaming transport");
+		expect(byRef.get("scaledown/summarize")?.detail).not.toContain("streaming unsupported");
+		expect(byRef.get("openrouter/scaledown/summarize")?.detail).not.toContain("non-streaming transport");
+		// The direct-route output cap still applies.
+		expect(byRef.get("scaledown/summarize")?.maxTokens).toBe(1_000);
+	});
 });

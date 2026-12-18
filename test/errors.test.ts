@@ -11,6 +11,8 @@ describe("classifyCompactionError", () => {
 		["AbortError: The user aborted a request.", "abort"],
 		[SCALEDOWN_400, "capability"],
 		["400: tool messages are not supported", "capability"],
+		["400: Streaming is not supported for this model", "capability"],
+		["Streaming is not supported (400)", "capability"],
 		["generation hit the token cap and the summary is incomplete", "length"],
 		["stopReason=length", "length"],
 		["Summarization failed: error code: 504", "transient"],
