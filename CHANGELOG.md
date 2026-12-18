@@ -1,5 +1,46 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Non-streaming transport for ScaleDown's direct route (ADR-0013, R-SUMMODEL-037).**
+ qi evaluates compaction through a streaming interface, while
+ `api.scaledown.ai` rejects streaming requests (`400 Streaming is not supported
+ for this model`, W-40). The extension now registers a `streamSimple` transport
+ for every direct-route ScaleDown provider and also passes it to `compact()` as
+ `streamFn` (host verification showed `completeSummarization()` bypasses the
+ provider registry when no `streamFn` is supplied). The transport makes one
+ non-streaming request (`stream` omitted, no tools or sampling parameters,
+ `max_tokens <= 1000`), replays the answer as synthetic assistant-message
+ events, maps usage/cost, and handles aborts and timeouts without throwing.
+- The direct ScaleDown route is now selectable. `/compact-model`, `status`, the
+ `/compact-model test` probe, and proactive compaction all work when the
+ provider transport was registered. Candidate rows show
+ `non-streaming transport` instead of `streaming unsupported`.
+- `test/scaledown-stream.test.ts` covers request shaping, the 1000-token cap,
+ verbatim envelope/event order, usage mapping, truncation and HTTP error
+ classification, abort/timeout behavior, empty transcripts, and idempotent
+ registration.
+
+### Changed
+
+- The ScaleDown direct-route selection refusal, status warning, probe guard, and
+ proactive inertness now apply only to providers whose transport was **not**
+ registered (R-SUMMODEL-035 unchanged for unadapted providers). Registration
+ failures degrade to the previous fail-closed behavior.
+- Streaming-400 responses are classified as capability failures and, when an
+ adapted transport is bypassed, the warning names `/compact-model` re-selection.
+- ADR-0013, status notes on R-SUMMODEL-006/035, and the ScaleDown section of the
+ README describe the transport and its limits.
+
+### Fixed
+
+- ScaleDown's direct route no longer has to be avoided as a workaround. Summary
+ JSON envelopes are still passed through verbatim so the existing unwrap and
+ inner `finish_reason: "length"` guard remain the single parser and truncation
+ check.
+
 ## [0.9.2] - 2026-12-07
 
 ### Fixed
