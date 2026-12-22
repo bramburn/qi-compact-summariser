@@ -36,8 +36,8 @@ import type { ExtensionAPI, ModelRegistry } from "@bramburn/qi-coding-agent";
 import { debugLog } from "./debug.ts";
 import { isScaleDownSummariser, type ScaleDownModelLike, scaleDownRoute } from "./providers/scaledown.ts";
 
-/** Direct API hard cap for `max_tokens`. */
-export const SCALEDOWN_DIRECT_MAX_TOKENS = 1000;
+/** Direct API output cap for `max_tokens` (probed 2026-12-22, ADR-0009 addendum 3). */
+export const SCALEDOWN_DIRECT_MAX_TOKENS = 4000;
 export const REQUEST_TIMEOUT_MS = 120_000;
 
 type DirectMessage = { role: "system" | "user" | "assistant"; content: string };

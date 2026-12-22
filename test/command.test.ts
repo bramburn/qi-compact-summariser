@@ -626,11 +626,11 @@ describe("/compact-model test on ScaleDown", () => {
 		await handleCompactModelCommand("test", context.ctx as ExtensionCommandContext, session);
 		const [model, request, options] = complete.mock.calls[0]!;
 		expect(model).toBe(scaledownDirect);
-		expect(options.maxTokens).toBeLessThanOrEqual(1_000);
+		expect(options.maxTokens).toBeLessThanOrEqual(4_000);
 		expect((request as { messages: unknown[] }).messages).toHaveLength(1);
 		const notice = context.notifications[0]?.message ?? "";
 		expect(notice).toContain("direct route");
-		expect(notice).toContain("budget 1000");
+		expect(notice).toContain("budget 4000");
 	});
 });
 

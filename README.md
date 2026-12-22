@@ -218,7 +218,7 @@ selecting it no longer produces
 
 | Route | baseUrl | Advertised output | Effective budget | Works on qi ≥ 0.85 |
 | --- | --- | --- | --- | --- |
-| Direct ScaleDown | `https://api.scaledown.ai/v1` | 1000 (hard cap) | 1000 | yes - extension registers a non-streaming transport |
+| Direct ScaleDown | `https://api.scaledown.ai/v1` | 4000 (hard cap) | 4000 | yes - extension registers a non-streaming transport |
 | OpenRouter / Kilo | `https://openrouter.ai/api/v1` | 4000 | 4000 (registry value) | yes |
 
 The registry's `maxTokens` is an upper bound: the adapter never raises it, and
@@ -226,11 +226,10 @@ only lowers it for the direct route's documented cap. A gateway's advertised
 limit is not a guarantee, so the **inner `finish_reason` in ScaleDown's JSON
 envelope** is always the authoritative truncation signal.
 
-**Recommendation:** the OpenRouter route remains the easiest choice because its
-4x budget means richer summaries and fewer short truncations; you opt in by
-adding the model with `maxTokens: 4000` as shown in "A model you expect is not
-listed". The direct route is now functional too, with its 1000-token cap
-enforced by the transport.
+**Recommendation:** the OpenRouter route is the easiest choice because it needs
+no transport, but both routes now share the same 4000-token budget; opt in by
+adding the model as shown in "A model you expect is not listed". The direct
+route is functional too, with its 4000-token cap enforced by the transport.
 
 ### Setup
 
@@ -266,11 +265,13 @@ for ScaleDown), then select it:
 
 ### Trade-off
 
-The gateway advertises 4000 output tokens and the direct API hard-caps at 1000.
-Both are shown in the picker and the probe reports the effective budget.
-ScaleDown offers a higher direct limit on request (neal@scaledown.ai); the
-OpenRouter route already provides 4000 without a transport. The direct
-transport never sends more than 1000 `max_tokens`, whatever the caller asks.
+The gateway advertises 4000 output tokens and the direct API stops at 4000 as
+well (probed 2026-12-22: `max_tokens: 4000` is honoured, `16384` is accepted but
+still stops at 4000 - ADR-0009 addendum 3). Both are shown in the picker and the
+probe reports the effective budget. ScaleDown offers a higher limit on request
+(neal@scaledown.ai); if that limit rises, the direct cap constant is the single
+place to update. The direct transport never sends more than 4000 `max_tokens`,
+whatever the caller asks.
 
 ### Large sessions and the gateway chunker
 

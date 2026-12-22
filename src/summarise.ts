@@ -30,6 +30,7 @@ import {
 	isScaleDownStreamingRejection,
 	isScaleDownSummariser,
 	resolveScaleDownBudget,
+	SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS,
 	type ScaleDownRoute,
 	scaleDownRoute,
 	shapeGatewayPreparation,
@@ -106,7 +107,7 @@ function acceptScaleDownResult(
 	if (unwrapped.truncated) {
 		const base =
 			route === "direct"
-				? `ScaleDown summary hit the 1000-token direct-API cap and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction. A higher limit is available from ScaleDown (neal@scaledown.ai), or select the OpenRouter route via /compact-model.`
+				? `ScaleDown summary hit the ${SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS}-token direct-API cap and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction. A higher limit is available from ScaleDown (neal@scaledown.ai), or select the OpenRouter route via /compact-model.`
 				: `ScaleDown summary hit this route's output cap (advertised ${budget} tokens; the upstream may cap lower) and is incomplete; it was NOT persisted. Falling back to qi's built-in compaction.`;
 		const warning = span ? `${base} The failed request covered ${span.span}.${span.recovery}` : base;
 		ctx.ui.notify(warning, "warning");

@@ -4,7 +4,9 @@
  * SOURCES OF TRUTH:
  * - https://docs.scaledown.ai/api-reference/summarize.md
  *   Direct API: only system + final user messages; tool roles => 400.
- *   `max_tokens` defaults to 1000 and larger values are capped at 1000.
+ *   `max_tokens` defaults to 1000; the documented output cap is 4000 tokens
+ * (probed 2026-12-22: 4000 is honoured, 16384 is accepted but still stops at
+ * 4000 - ADR-0009 addendum 3).
  * - https://openrouter.ai/api/v1/models/scaledown/summarize/endpoints
  *   Gateway: `max_completion_tokens` 4000, context 1,000,000,
  *   `supported_parameters: ["max_tokens"]` only (no temperature/thinking).
@@ -21,8 +23,8 @@
 
 import type { SessionBeforeCompactEvent } from "@bramburn/qi-coding-agent";
 
-/** Direct-route hard cap. Larger `max_tokens` values are capped server-side. */
-export const SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS = 1000;
+/** Direct-route output cap. Larger `max_tokens` values are capped server-side. */
+export const SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS = 4000;
 
 /** Fallback when the registry does not advertise an output budget. */
 const DEFAULT_OUTPUT_TOKENS = 1000;

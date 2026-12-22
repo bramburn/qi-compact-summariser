@@ -33,9 +33,9 @@ Register a non-streaming transport for every direct-route ScaleDown provider and
 supply the same function as `compact()`'s `streamFn`:
 
 1. `src/scaledown-stream.ts` performs ONE `fetch` with `stream` omitted and
-   `max_tokens <= 1000`, then replays the answer as synthetic assistant-message
-   events (`start`, `text_*`, `done` or `error`). It never throws; aborts end as
-   `stopReason: "aborted"` and are silent upstream.
+   `max_tokens <= 4000` (ADR-0009 addendum 3), then replays the answer as
+ synthetic assistant-message events (`start`, `text_*`, `done` or `error`). It
+ never throws; aborts end as `stopReason: "aborted"` and are silent upstream.
 2. The response content is passed through VERBATIM, including the JSON envelope,
    so `unwrapScaleDownSummary` and the inner-`finish_reason: "length"` refusal
    remain the single summary parser and truncation guard (R-SUMMODEL-027/028).
@@ -52,7 +52,7 @@ supply the same function as `compact()`'s `streamFn`:
 
 - The ScaleDown direct route works end to end on a streaming host without a
   core change; the selector no longer needs a workaround.
-- Direct-route output is still capped at 1000 tokens, so inner
+- Direct-route output is capped at 4000 tokens (ADR-0009 addendum 3), so inner
   `finish_reason: "length"` remains a real, guarded failure mode.
 - Providers whose transport registration fails are still selectable only via
   the gateway route, exactly as under ADR-0011.
@@ -72,7 +72,7 @@ supply the same function as `compact()`'s `streamFn`:
 ## Compliance checklist
 
 - Request body contains no `stream` key, no `tools`, no sampling params, and
-  `max_tokens <= 1000` (`test/scaledown-stream.test.ts`).
+  `max_tokens <= 4000` (`test/scaledown-stream.test.ts`).
 - `unwrapScaleDownSummary` remains the only JSON-envelope parser; the transport
   returns raw text.
 - `test/abort-cancels-host-run.test.ts` passes unchanged.

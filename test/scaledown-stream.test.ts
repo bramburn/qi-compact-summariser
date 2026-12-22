@@ -98,7 +98,7 @@ async function collect(stream: ReturnType<typeof streamScaleDownDirect>) {
 }
 
 describe("streamScaleDownDirect: request shaping", () => {
-	it("omits stream/tools/sampling params, caps max_tokens at 1000, and sends bearer auth", async () => {
+	it("omits stream/tools/sampling params, caps max_tokens at 4000, and sends bearer auth", async () => {
 		const server = await startServer((_req, res) => {
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end(JSON.stringify({ choices: [{ message: { content: ENVELOPE }, finish_reason: "stop" }] }));

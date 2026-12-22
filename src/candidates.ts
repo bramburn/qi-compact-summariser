@@ -52,8 +52,8 @@ export function formatTokens(tokens: number): string {
 
 /**
  * Effective output budget shown and ranked by the picker. ScaleDown's direct
- * route hard-caps at 1000 even when the registry advertises more, so display
- * the route-aware number (ADR-0009, R-SUMMODEL-026).
+ * route caps output at 4000 tokens even when the registry advertises more, so
+ * display the route-aware number (ADR-0009 addendum 3, R-SUMMODEL-026).
  */
 export function outputBudget(model: Model<Api>): number {
 	return isScaleDownSummariser(model) ? resolveScaleDownBudget(model) : model.maxTokens;

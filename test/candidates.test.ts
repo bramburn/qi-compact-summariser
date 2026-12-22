@@ -138,15 +138,15 @@ describe("buildSelectOptions", () => {
 });
 
 describe("ScaleDown route-aware display budget", () => {
-	it("shows the direct-route hard cap instead of the advertised value", () => {
+	it("shows the direct-route output cap instead of the advertised value", () => {
 		const model = fakeModel("scaledown", "summarize-1", {
 			baseUrl: "https://api.scaledown.ai/v1",
 			maxTokens: 8_192,
 		});
 		const [candidate] = collectCandidates(fakeRegistry({ models: [model] }).registry);
-		expect(candidate?.maxTokens).toBe(1000);
-		expect(candidate?.detail).toContain("out 1k");
-		expect(summaryBudget(model, {})).toBe(1000);
+		expect(candidate?.maxTokens).toBe(4000);
+		expect(candidate?.detail).toContain("out 4k");
+		expect(summaryBudget(model, {})).toBe(4000);
 	});
 
 	it("keeps the gateway-advertised budget", () => {
@@ -202,6 +202,6 @@ describe("ScaleDown candidate annotation", () => {
 		expect(byRef.get("scaledown/summarize")?.detail).not.toContain("streaming unsupported");
 		expect(byRef.get("openrouter/scaledown/summarize")?.detail).not.toContain("non-streaming transport");
 		// The direct-route output cap still applies.
-		expect(byRef.get("scaledown/summarize")?.maxTokens).toBe(1_000);
+		expect(byRef.get("scaledown/summarize")?.maxTokens).toBe(4_000);
 	});
 });

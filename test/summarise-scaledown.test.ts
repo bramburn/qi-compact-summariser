@@ -150,9 +150,9 @@ describe("ScaleDown request shaping", () => {
 
 		expect(compactMock).toHaveBeenCalledTimes(1);
 		const [prep, model, , , , , thinking, streamFn, , , , , summaryMaxTokens] = lastCall();
-		expect(model).toMatchObject({ provider: "scaledown", id: "summarize-1", maxTokens: 1_000 });
+		expect(model).toMatchObject({ provider: "scaledown", id: "summarize-1", maxTokens: 4_000 });
 		expect(thinking).toBe("off");
-		expect(summaryMaxTokens).toBe(1_000);
+		expect(summaryMaxTokens).toBe(4_000);
 		expect(typeof streamFn).toBe("function");
 		const shaped = prep as unknown as {
 			messagesToSummarize: { role: string }[];
@@ -188,7 +188,7 @@ describe("ScaleDown request shaping", () => {
 		expect(context.notifications.filter((n) => n.type === "warning")).toHaveLength(1);
 	});
 
-	it("keeps the registry-advertised gateway budget instead of clamping to 1000", async () => {
+	it("keeps the registry-advertised gateway budget instead of clamping to the direct cap", async () => {
 		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
 		const { context } = setup();
 		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));

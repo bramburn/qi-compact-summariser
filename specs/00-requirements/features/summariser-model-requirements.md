@@ -555,8 +555,9 @@ to [16000, registry window]) so chunk sizes stay gateway-friendly. The extension
 still never chunks, retries, or calls a provider itself.
 
 Output budget is route-aware. The direct ScaleDown API
-(`api.scaledown.ai`) hard-caps `max_tokens` at 1000. Gateway routes
-(OpenRouter/Kilo) advertise a larger limit (4000 at the time of writing) and
+(`api.scaledown.ai`) caps `max_tokens` at 4000 (probed 2026-12-22: 4000 is
+honoured, larger requests are accepted but still stop at 4000; ADR-0009
+addendum 3). Gateway routes (OpenRouter/Kilo) advertise the same 4000 limit and
 accept only `max_tokens`; the registry-advertised budget is the upper bound on
 those routes and is never raised by this extension.
 
@@ -569,10 +570,11 @@ Acceptance criteria:
 - AC1b: On the gateway route message count and order are preserved (minus
  system/empty messages) and the shaped `contextWindow` is <= the registry
  window.
-- AC2: For the direct route, `max_tokens` reaching the provider is <= 1000 and
- the forwarded `summaryMaxTokens` is <= 1000.
+- AC2: For the direct route, `max_tokens` reaching the provider is <= 4000 and
+ the forwarded `summaryMaxTokens` is <= 4000.
 - AC3: For a gateway route with registry `maxTokens` 4000, 4000 is forwarded
- (not clamped to 1000); a higher advertised value is passed through unchanged.
+ (not clamped to the direct cap); a higher advertised value is passed through
+ unchanged.
 - AC4: Non-adapter models' `compact()` arguments are unchanged (pinned by a
  test).
 - AC5: An empty flattened transcript causes no host call and no notification.
@@ -835,7 +837,7 @@ Priority: must
 Statement: The extension registers a non-streaming transport for every
 direct-route ScaleDown provider and supplies it to the host's `compact()` as
 `streamFn`. The transport performs one non-streaming request (`stream` omitted,
-`max_tokens <= 1000`, no tools, no sampling params), replays the result as
+`max_tokens <= 4000`, no tools, no sampling params), replays the result as
 synthetic assistant-message events, and passes the response envelope through
 verbatim to the existing unwrap/guard. Registration is idempotent, occurs on
 every `session_start`, and never throws.
@@ -843,7 +845,7 @@ every `session_start`, and never throws.
 Acceptance criteria:
 
 - AC1: The request body has no `stream`, `tools`, or sampling-parameter field;
-  `max_tokens` is at most 1000 even when the caller/model advertise more; an
+  `max_tokens` is at most 4000 even when the caller/model advertise more; an
   `Authorization: Bearer` header is sent when an API key is available.
 - AC2: A documented envelope is emitted verbatim as one text block with event
   order `start -> text_start -> text_delta -> text_end -> done`, and usage maps

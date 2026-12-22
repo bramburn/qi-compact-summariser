@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.9.4] - 2026-12-22
+
+### Changed
+
+- **The ScaleDown direct route's output cap is 4000 tokens, not 1000
+ (ADR-0009 addendum 3, R-SUMMODEL-026 AC2, R-SUMMODEL-037 AC1).** Probing
+ `POST https://api.scaledown.ai/v1/chat/completions` on 2026-12-22 showed the
+ published 1000-token cap is stale: `max_tokens: 4000` is honoured (~10.9k
+ chars) and the inner notice names 4000 as the limit, while `max_tokens: 16384`
+ is accepted yet still stops at 4000. `SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS` and
+ `SCALEDOWN_DIRECT_MAX_TOKENS` are now 4000, so a direct-route model that
+ advertises 4000 gets the same budget as the OpenRouter gateway route instead
+ of silently truncated summaries. Registry values remain an upper bound; the
+ transport still never sends more than the cap, and the inner
+ `finish_reason: "length"` stays the authoritative truncation signal.
+- User-visible impact: the `/compact-model` picker now shows `out 4k` for a
+ direct-route ScaleDown model (was `out 1k`), `/compact-model test` reports
+ `budget 4000`, and the truncation warning interpolates the constant
+ (`4000-token direct-API cap`) so it cannot drift again. Direct-route setups
+ should raise `maxTokens` to 4000 in `~/.qi/agent/models.json` to benefit;
+ `DEFAULT_OUTPUT_TOKENS` stays 1000 for a registry that advertises no budget.
+- README (routes table, recommendation, trade-off), ADR-0009, ADR-0013, and
+ R-SUMMODEL-026/037 no longer describe a 1000-token direct cap. Tests in
+ `test/scaledown.test.ts`, `test/scaledown-stream.test.ts`,
+ `test/candidates.test.ts`, `test/command.test.ts`, and
+ `test/summarise-scaledown.test.ts` pin the 4000 budget.
+
 ## [0.9.3] - 2026-12-18
 
 ### Added

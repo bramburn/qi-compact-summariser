@@ -208,3 +208,25 @@ nothing:
 Expected first-run cost: the initial compaction of a very large session is
 several sequential gateway requests. The recovery recipe is still the fastest
 way to unstick an already-huge session.
+
+## Addendum 3 (2026-12-22): the direct output cap is 4000, not 1000
+
+Decision 4 capped the direct route at 1000 `max_tokens`, following the published
+`max_tokens` default. Live probing of `POST https://api.scaledown.ai/v1/chat/completions`
+with `model: summarize` shows that cap is stale:
+
+| `max_tokens` sent | outer `finish_reason` | inner `finish_reason` | `output_chars` | inner `notice` |
+| --- | --- | --- | --- | --- |
+| 1000 | `stop` | `stop` | 341 | none |
+| 4000 | `length` | `length` | 10918 | "reached the 4000-token output limit" |
+| 16384 | `length` | `length` | 10698 | "reached the 4000-token output limit" |
+
+So the direct API honours 4000 output tokens, and requests above 4000 are
+accepted but still stop at 4000 (the notice names the real limit). The 1000
+value was never a server-side rejection - it only caused shorter, needlessly
+truncated summaries. `SCALEDOWN_DIRECT_MAX_OUTPUT_TOKENS` and
+`SCALEDOWN_DIRECT_MAX_TOKENS` are both 4000; the truncation warning interpolates
+the constant so it cannot drift again. The inner `finish_reason` remains the
+authoritative truncation signal, and the transport still never sends more than
+the cap. `DEFAULT_OUTPUT_TOKENS` stays 1000 for a registry that advertises no
+budget.
