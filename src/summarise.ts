@@ -40,6 +40,7 @@ import {
 	unwrapScaleDownSummary,
 } from "./providers/scaledown.ts";
 import { parseModelRef } from "./resolve.ts";
+import { readHostRetryPolicy } from "./retry-policy.ts";
 import { streamScaleDownDirect } from "./scaledown-stream.ts";
 import type { SummariserSession } from "./session.ts";
 import { loadSummariserSettings, type SummariserSettings } from "./settings.ts";
@@ -251,6 +252,10 @@ export async function handleSessionBeforeCompact(
 	if (plan.overridesHost) warnOverrideOnce(session, ctx, plan);
 
 	const settings: SummariserSettings = await loadSummariserSettings(ctx.cwd).catch(() => ({}));
+	// qi's own retry/backoff policy. `undefined` would disable host retries in
+	// `retryAssistantCall`, turning a transient 429/5xx into an instant fallback
+	// (W-47); the extension only supplies the policy, the host still retries.
+	const retryPolicy = readHostRetryPolicy(ctx);
 	if (event.signal.aborted) {
 		debugLog("abort: event signal fired while loading settings; cancelling host run");
 		return { cancel: true };
@@ -308,7 +313,7 @@ export async function handleSessionBeforeCompact(
 				settings.summaryThinking ?? "off",
 				undefined,
 				fallbackAuth.env,
-				undefined,
+				retryPolicy,
 				undefined,
 				false,
 				settings.summaryMaxTokens,
@@ -567,7 +572,7 @@ export async function handleSessionBeforeCompact(
 			callThinking,
 			directAdapted ? streamScaleDownDirect : undefined,
 			primaryAuth.env,
-			undefined, // retry: use the host default policy
+			retryPolicy, // qi's settings.retry policy; undefined disables host retries
 			undefined, // callbacks
 			false, // replayPrefix: not resolvable from an extension; see README
 			callSummaryMaxTokens,
@@ -650,6 +655,14 @@ export async function handleSessionBeforeCompact(
 		if (errorClass === "request") {
 			ctx.ui.notify(
 				`Compaction summariser ${ref} rejected the request as malformed (${describeError(error)}). This indicates an adapter or provider compatibility problem.${fallbackNote}`,
+				"warning",
+			);
+			return finish(await recoverWithSession());
+		}
+
+		if (errorClass === "rate_limit") {
+			ctx.ui.notify(
+				`Compaction summariser ${ref} was rate-limited (${describeError(error)}). qi's retries did not get through the provider's queue.${fallbackNote} If this repeats, select the OpenRouter route (/compact-model openrouter/scaledown/summarize) or another model.`,
 				"warning",
 			);
 			return finish(await recoverWithSession());

@@ -14,6 +14,7 @@ vi.mock("@bramburn/qi-coding-agent", () => ({
 	SettingsManager: {
 		create: () => ({
 			getCompactionModel: () => hostCompactionModel,
+			getRetrySettings: () => ({ enabled: true, maxRetries: 3, baseDelayMs: 2000 }),
 			setCompactionModel: (model: { provider: string; modelId: string } | undefined) => {
 				hostCompactionModel = model;
 			},
@@ -149,9 +150,10 @@ describe("ScaleDown request shaping", () => {
 		);
 
 		expect(compactMock).toHaveBeenCalledTimes(1);
-		const [prep, model, , , , , thinking, streamFn, , , , , summaryMaxTokens] = lastCall();
+		const [prep, model, , , , , thinking, streamFn, , retry, , , summaryMaxTokens] = lastCall();
 		expect(model).toMatchObject({ provider: "scaledown", id: "summarize-1", maxTokens: 4_000 });
 		expect(thinking).toBe("off");
+		expect(retry).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 2000 });
 		expect(summaryMaxTokens).toBe(4_000);
 		expect(typeof streamFn).toBe("function");
 		const shaped = prep as unknown as {
@@ -479,6 +481,27 @@ describe("ScaleDown error mapping", () => {
 		expect(warnings[0]?.message).toContain("504");
 		expect(warnings[0]?.message).toContain("3 messages / 180000 tokens");
 		expect(warnings[0]?.message).toContain("session-provider/session-model");
+	});
+
+	it("emits one rate-limit warning on 429 after the host's retries are exhausted, then falls back", async () => {
+		hostCompactionModel = { provider: gatewayScaleDown.provider, modelId: gatewayScaleDown.id };
+		const { context } = setup();
+		compactMock.mockRejectedValueOnce(new Error("Summarization failed: 429: Max queue length has been reached"));
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("session-model summary"));
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			context.ctx,
+			createSummariserSession(),
+		);
+
+		expect(result?.compaction?.summary).toBe("session-model summary");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("was rate-limited");
+		expect(warnings[0]?.message).toContain("429");
+		expect(warnings[0]?.message).toContain("Falling back to session model session-provider/session-model");
 	});
 
 	it("does not fall back when the signal aborts during the adapter failure", async () => {

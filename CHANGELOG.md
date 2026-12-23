@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A transient 429 no longer fails compaction on the first attempt (W-47,
+ R-SUMMODEL-006 status note, R-SUMMODEL-029).** `compact()` forwards its
+ `retry` argument straight to qi's `retryAssistantCall()`, where `undefined`
+ means `maxAttempts = 0`. The hook passed `undefined` under the comment "use
+ the host default policy", which actually disabled every retry, so ScaleDown's
+ `429: Max queue length has been reached` (their summarize queue is full at
+ admission) became an immediate warning and session-model fallback. The hook
+ now passes qi's own `settings.retry` policy read through
+ `SettingsManager.getRetrySettings()` (`src/retry-policy.ts`), on both the
+ adapter call and the session-model fallback, so 429/5xx failures back off
+ with the same exponential delay qi's built-in compaction uses. The extension
+ supplies only the policy object; retry execution stays host-owned.
+- **429 / queue-full has its own error class and warning.**
+ `classifyCompactionError` gained a `rate_limit` class (`429`, `rate limit`,
+ `too many requests`, `max queue length`). When qi's retries are exhausted the
+ user sees `Compaction summariser <ref> was rate-limited (…)` and the
+ OpenRouter-route advice, instead of the generic `Compaction with … failed`
+ wording.
+- User-visible impact: a ScaleDown queue-full burst now rides out through qi's
+ retry/backoff instead of skipping the configured summariser for that
+ compaction. No configuration change is needed; `settings.retry.enabled:
+ false` still disables retries exactly as before.
+- Tests: `test/retry-policy.test.ts` (policy pass-through, disabled policy,
+ junk values, unreadable settings), `test/errors.test.ts` (429 mapping), and
+ `test/summarise-scaledown.test.ts` (policy forwarded to `compact()`, 429
+ warning wording).
+
 ## [0.9.4] - 2026-12-22
 
 ### Changed

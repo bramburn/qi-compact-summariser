@@ -12,10 +12,21 @@
  *   permanent model-choice error even though it is an HTTP 4xx, not a
  *   gateway timeout.
  * - length is the host's "summary is incomplete" refusal.
+ * - rate_limit is HTTP 429 / provider queue-full (ScaleDown's "Max queue
+ * length has been reached", W-47). qi retries these via the host policy, so
+ * reaching this class means every attempt was throttled.
  * - transient is the gateway/timeout family (R-SUMMODEL-021).
  */
 
-export type CompactionErrorClass = "abort" | "transient" | "capability" | "billing" | "request" | "length" | "other";
+export type CompactionErrorClass =
+	| "abort"
+	| "rate_limit"
+	| "transient"
+	| "capability"
+	| "billing"
+	| "request"
+	| "length"
+	| "other";
 
 const ABORT =
 	/\bAbortError\b|operation (?:was )?aborted|request was aborted|was aborted|aborted\b|compaction cancelled/i;
@@ -24,6 +35,7 @@ const CAPABILITY =
 const BILLING = /\b402\b|insufficient (?:credit|credits|balance|quota)|payment required/i;
 const REQUEST = /\b422\b|invalid request body|malformed (?:request|body)|no input text/i;
 const LENGTH = /hit the token cap|stopReason.*length|summary is incomplete/i;
+const RATE_LIMIT = /\b429\b|rate.?limit|too many requests|max queue length/i;
 const TRANSIENT =
 	/\b50[0234]\b|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|network error/i;
 
@@ -68,6 +80,7 @@ export function classifyCompactionError(error: unknown): CompactionErrorClass {
 	if (BILLING.test(text)) return "billing";
 	if (REQUEST.test(text)) return "request";
 	if (LENGTH.test(text)) return "length";
+	if (RATE_LIMIT.test(text)) return "rate_limit";
 	if (TRANSIENT.test(text)) return "transient";
 	return "other";
 }

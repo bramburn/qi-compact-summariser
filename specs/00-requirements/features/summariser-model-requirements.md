@@ -126,9 +126,18 @@ Status note (ADR-0013): amended. A provider *transport* adapter
 (`streamSimple`/`streamFn`) is permitted; chunking, retry, budget clamping, and
 summarisation remain host-owned.
 
+Status note (W-47): clarified. `compact()` takes a `retry` policy object and
+forwards it to qi's `retryAssistantCall()`; an `undefined` policy means zero
+retries, so passing nothing disabled the host's own retry/backoff. The hook now
+passes qi's `settings.retry` policy (`SettingsManager.getRetrySettings()`) - a
+configuration read, not a retry loop. Retry execution, backoff, and abort-aware
+sleep stay host-owned.
+
 Acceptance criteria:
 
 - The extension contains no chunking, budget-clamping, or retry logic.
+- `compact()` receives the host's `settings.retry` policy as its `retry`
+  argument, and `undefined` only when the settings cannot be read.
 - `compact()` receives the hook's `preparation` object and abort signal
   unchanged.
 
@@ -640,7 +649,8 @@ Priority: should
 
 Statement: ScaleDown status codes map to one actionable warning each: 402
 (insufficient credits) to a billing class, 400 "no input text" and 422
-(malformed body) to a request class, 500/504 to the existing transient class
+(malformed body) to a request class, 429 (including "Max queue length has been
+reached") to a rate-limit class, 500/504 to the existing transient class
 (R-SUMMODEL-021). Every path returns `undefined`.
 
 Acceptance criteria:
