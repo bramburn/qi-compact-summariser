@@ -78,3 +78,29 @@ supply the same function as `compact()`'s `streamFn`:
 - `test/abort-cancels-host-run.test.ts` passes unchanged.
 - The extension factory never throws; registration errors are logged.
 - No file in the qi monorepo is modified or imported.
+
+## Addendum (2026-12-24): per-chunk envelope unwrapping and sequential folding
+
+Decision 2 passed the direct JSON envelope through verbatim so
+`acceptScaleDownResult()` could unwrap it once after `compact()` returned. That
+required single-message flattening (`shapePreparationForPlainText()`), which
+caused `generateSummaryWithUsage()` (`currentMessages.length < 2`) to bypass
+chunking and split-and-retry on large contexts (e.g. 500k tokens against the
+4000-token output cap).
+
+Updated behaviour for adapted direct providers:
+
+1. `streamScaleDownDirect()` unwraps each response through
+   `unwrapScaleDownSummary()` (fail-closed: malformed envelopes terminate the
+   stream with a `422:` error).
+2. Either outer or inner `finish_reason === "length"` is mapped to
+   `output.stopReason = "length"`, so qi's truncation guard and split-and-retry
+   engage on every chunk (R-SUMMODEL-007/028 still hold).
+3. `handleSessionBeforeCompact()` shapes adapted direct-route preparations with
+   `shapeGatewayPreparation()` and `shapeScaleDownGatewayModel()` (48k default
+   chunk target, `QI_SCALEDOWN_CHUNK_TOKENS` override, oversized-message
+   segmentation), enabling qi's sequential folding with clean plain-text
+   `<previous-summary>` handoffs between chunks.
+4. `acceptScaleDownResult()` and `/compact-model test` accept already-unwrapped
+   plain text for adapted direct providers while still unwrapping envelopes if
+   present.

@@ -1,5 +1,45 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **ScaleDown direct route now supports qi's chunk-safe sequential folding
+  (ADR-0013 addendum, ADR-0011, R-SUMMODEL-007/027/028/034).** Previously,
+  `handleSessionBeforeCompact()` flattened the entire direct-route transcript
+  into a single user message (`shapePreparationForPlainText`) so one JSON
+  envelope could be unwrapped after `compact()` returned. Because qi's
+  `generateSummaryWithUsage()` skips chunking and split-and-retry whenever
+  `messages.length < 2`, large contexts (e.g. 500k tokens) were sent in one
+  request against ScaleDown's 4000-token output cap and failed immediately on
+  truncation.
+- `streamScaleDownDirect()` (`src/scaledown-stream.ts`) now unwraps each
+  response's ScaleDown JSON envelope via `unwrapScaleDownSummary()` (fail-closed
+  with `422:` on malformed payloads) and maps an inner `finish_reason: "length"`
+  to `stopReason: "length"` even when the outer finish reason is `"stop"`.
+  Adapted direct-route compactions (`src/summarise.ts`) now use
+  `shapeGatewayPreparation()` and `shapeScaleDownGatewayModel()`, preserving
+  message boundaries, segmenting oversized messages, and shaping `contextWindow`
+  to the 48k-token chunk target (`QI_SCALEDOWN_CHUNK_TOKENS` to override) so qi
+  folds chunks sequentially with plain-text `<previous-summary>` and can
+  split-and-retry any truncated chunk.
+- **Length-failure diagnostics and `/compact-model status`:** `length` failures
+  in `src/summarise.ts` now report the failed span and chunk target alongside
+  the session-model fallback; `/compact-model status` reports the chunk target
+  for adapted direct ScaleDown models; `/compact-model test` accepts unwrapped
+  plain text from the adapted direct transport.
+- User-visible impact: direct-route ScaleDown compactions on large sessions now
+  chunk and split-and-retry through qi's sequential folder instead of sending
+  the whole context in one unchunked call. Note that ScaleDown's upstream
+  4000-token output cap and qi's sequential-folding prompt growth still bound
+  how much context can fit in one summary before falling back to the session
+  model.
+- Tests: `test/scaledown-stream.test.ts` (per-call unwrapping, inner-length
+  mapping, fail-closed malformed envelope, end-to-end `hostCompact` sequential
+  folding and split-and-retry), `test/summarise-scaledown.test.ts` (chunk-safe
+  shaping and length-error diagnostics on adapted direct route), and
+  `test/command.test.ts` (`status` chunk target and `test` unwrapped probe).
+
 ## [0.9.5] - 2026-12-24
 
 ### Fixed
