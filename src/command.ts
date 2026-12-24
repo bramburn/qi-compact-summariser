@@ -432,7 +432,9 @@ async function runStatus(ctx: ExtensionContext, session: SummariserSession): Pro
 		}
 		if (isScaleDownSummariser(plan.model) && scaleDownRoute(plan.model) === "direct") {
 			if (session.scaledownTransportProviders.has(plan.model.provider)) {
-				lines.push("ScaleDown direct route: non-streaming transport active.");
+				lines.push(
+					`ScaleDown direct route: non-streaming transport active, chunk target ${resolveScaleDownGatewayChunkTokens(plan.model)} input tokens/chunk (QI_SCALEDOWN_CHUNK_TOKENS to override).`,
+				);
 			} else {
 				level = "warning";
 				lines.push(
@@ -596,7 +598,9 @@ async function runTest(ctx: ExtensionCommandContext, session: SummariserSession)
 	}
 	if (scaleDown) {
 		const raw = response.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-		const unwrapped = unwrapScaleDownSummary(raw, { allowPlainText: scaleDownRoute(model) === "gateway" });
+		const allowPlainText =
+			scaleDownRoute(model) === "gateway" || session.scaledownTransportProviders.has(model.provider);
+		const unwrapped = unwrapScaleDownSummary(raw, { allowPlainText });
 		if (!unwrapped.ok) {
 			notify(
 				ctx,

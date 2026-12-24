@@ -220,14 +220,20 @@ describe("/compact-model status", () => {
 		expect(notification?.message ?? "").toContain("openrouter/scaledown/summarize");
 	});
 
-	it("reports the non-streaming transport for an adapted direct ref", async () => {
-		const { context, session } = setupWithModels([sessionModel, scaledownDirect]);
+	it("reports the non-streaming transport and chunk target for an adapted direct ref", async () => {
+		const bigDirect = fakeModel("scaledown", "summarize-1", {
+			baseUrl: "https://api.scaledown.ai/v1",
+			maxTokens: 4_000,
+			contextWindow: 1_000_000,
+		});
+		const { context, session } = setupWithModels([sessionModel, bigDirect]);
 		session.scaledownTransportProviders.add("scaledown");
-		seedHost(scaledownDirect.provider, scaledownDirect.id);
+		seedHost(bigDirect.provider, bigDirect.id);
 		await handleCompactModelCommand("status", context.ctx as ExtensionCommandContext, session);
 		const notification = context.notifications[0];
 		expect(notification?.type).toBe("info");
 		expect(notification?.message ?? "").toContain("non-streaming transport");
+		expect(notification?.message ?? "").toContain("chunk target 48000 input tokens/chunk");
 	});
 
 	it("notes the per-session settings cache", async () => {
@@ -616,7 +622,7 @@ describe("/compact-model test on ScaleDown", () => {
 			content: [
 				{
 					type: "text",
-					text: JSON.stringify({ summary: "A one-sentence probe summary.", finish_reason: "stop" }),
+					text: "A one-sentence probe summary.",
 				},
 			],
 			usage: { input: 10, output: 3 },
@@ -631,6 +637,7 @@ describe("/compact-model test on ScaleDown", () => {
 		const notice = context.notifications[0]?.message ?? "";
 		expect(notice).toContain("direct route");
 		expect(notice).toContain("budget 4000");
+		expect(notice).toContain("summary 29 chars");
 	});
 });
 

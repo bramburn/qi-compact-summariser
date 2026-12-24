@@ -96,8 +96,11 @@ function acceptScaleDownResult(
 	route: ScaleDownRoute,
 	budget: number,
 	span?: SpanContext,
+	directAdapted = false,
 ): CompactionResult | undefined {
-	const unwrapped = unwrapScaleDownSummary(result.summary, { allowPlainText: route === "gateway" });
+	const unwrapped = unwrapScaleDownSummary(result.summary, {
+		allowPlainText: route === "gateway" || directAdapted,
+	});
 	if (!unwrapped.ok) {
 		ctx.ui.notify(
 			`ScaleDown summariser ${ref} returned a response the adapter could not read (${unwrapped.reason}). Falling back to qi's built-in compaction.`,
@@ -377,7 +380,7 @@ export async function handleSessionBeforeCompact(
 	let callSummaryMaxTokens = settings.summaryMaxTokens;
 	let scaleDownBudget: number | undefined;
 	let scaleDownRouteKind: ScaleDownRoute | undefined;
-	let gatewayChunkTokens: number | undefined;
+	let scaleDownChunkTokens: number | undefined;
 	let directAdapted = false;
 	if (scaleDown && !blockedAtEntry) {
 		scaleDownBudget = resolveScaleDownBudget(model);
@@ -385,24 +388,25 @@ export async function handleSessionBeforeCompact(
 		callModel = shapeScaleDownModel(model);
 		callThinking = "off";
 		callSummaryMaxTokens = Math.min(settings.summaryMaxTokens ?? scaleDownBudget, scaleDownBudget);
-		if (scaleDownRouteKind === "gateway") {
-			// Gateway responses are plain text (W-39), so the host's chunker and
-			// outer truncation guard are enough: keep message boundaries, segment
-			// oversized messages, and let qi map-reduce ~48k-token chunks instead
-			// of sending one giant request (ADR-0011).
-			const gateway = shapeGatewayPreparation(event.preparation, model);
-			if (gateway.empty) {
-				debugLog(`hook: ${ref} gateway flatten produced no messages; abstaining`);
+		directAdapted = scaleDownRouteKind === "direct" && session.scaledownTransportProviders.has(provider);
+		if (scaleDownRouteKind === "gateway" || directAdapted) {
+			// Gateway responses are plain text (W-39), and the adapted direct
+			// transport unwraps each chunk envelope and maps inner length to
+			// stopReason="length" (ADR-0013 addendum). Keep message boundaries,
+			// segment oversized messages, and let qi sequentially fold ~48k-token
+			// chunks instead of sending one giant request (ADR-0011).
+			const chunked = shapeGatewayPreparation(event.preparation, model);
+			if (chunked.empty) {
+				debugLog(`hook: ${ref} ${scaleDownRouteKind} flatten produced no messages; abstaining`);
 				return undefined;
 			}
-			callPreparation = gateway.preparation;
+			callPreparation = chunked.preparation;
 			callModel = shapeScaleDownGatewayModel(callModel);
-			gatewayChunkTokens = gateway.chunkTokens;
+			scaleDownChunkTokens = chunked.chunkTokens;
 			debugLog(
-				`hook: scaledown route=gateway budget=${scaleDownBudget} messages=${gateway.preparation.messagesToSummarize.length} chunkTokens=${gatewayChunkTokens}`,
+				`hook: scaledown route=${scaleDownRouteKind} budget=${scaleDownBudget} messages=${chunked.preparation.messagesToSummarize.length} chunkTokens=${scaleDownChunkTokens}`,
 			);
 		} else {
-			directAdapted = session.scaledownTransportProviders.has(provider);
 			const flattened = flattenTranscript([
 				...event.preparation.messagesToSummarize,
 				...event.preparation.turnPrefixMessages,
@@ -417,13 +421,13 @@ export async function handleSessionBeforeCompact(
 	}
 
 	// Span diagnostics (ADR-0011, W-42): tell the user how large the failed
-	// request was, why the gateway chunks it, and how to unstick a session that
+	// request was, why ScaleDown chunks it, and how to unstick a session that
 	// has never persisted a summary (failed compactions never shrink the span).
 	const spanMessages =
 		(event.preparation.messagesToSummarize?.length ?? 0) + (event.preparation.turnPrefixMessages?.length ?? 0);
 	const span: SpanContext = {
 		span: `${spanMessages} messages / ${event.preparation.tokensBefore ?? 0} tokens${
-			gatewayChunkTokens !== undefined ? `, gateway chunks at ${gatewayChunkTokens} tokens` : ""
+			scaleDownChunkTokens !== undefined ? `, ${scaleDownRouteKind} chunks at ${scaleDownChunkTokens} tokens` : ""
 		}`,
 		recovery: event.preparation.previousSummary
 			? ""
@@ -581,7 +585,7 @@ export async function handleSessionBeforeCompact(
 		// superseded compaction whose result will be discarded below.
 		const accepted =
 			scaleDown && !event.signal.aborted && scaleDownBudget !== undefined && scaleDownRouteKind !== undefined
-				? acceptScaleDownResult(result, ctx, ref, scaleDownRouteKind, scaleDownBudget, span)
+				? acceptScaleDownResult(result, ctx, ref, scaleDownRouteKind, scaleDownBudget, span, directAdapted)
 				: result;
 		debugLog(`flight ${key}: resolved`);
 
@@ -663,6 +667,14 @@ export async function handleSessionBeforeCompact(
 		if (errorClass === "rate_limit") {
 			ctx.ui.notify(
 				`Compaction summariser ${ref} was rate-limited (${describeError(error)}). qi's retries did not get through the provider's queue.${fallbackNote} If this repeats, select the OpenRouter route (/compact-model openrouter/scaledown/summarize) or another model.`,
+				"warning",
+			);
+			return finish(await recoverWithSession());
+		}
+
+		if (errorClass === "length") {
+			ctx.ui.notify(
+				`Compaction with ${ref} failed: ${describeError(error)}. The failed request covered ${span.span}.${span.recovery}${fallbackNote}`,
 				"warning",
 			);
 			return finish(await recoverWithSession());

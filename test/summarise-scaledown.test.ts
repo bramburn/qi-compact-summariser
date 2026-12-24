@@ -136,37 +136,87 @@ describe("ScaleDown request shaping", () => {
 		expect(warnings[0]?.message).toContain("Falling back to session model session-provider/session-model");
 	});
 
-	it("uses the non-streaming transport for an adapted direct route", async () => {
-		hostCompactionModel = { provider: directScaleDown.provider, modelId: directScaleDown.id };
-		const { context } = setup();
-		compactMock.mockResolvedValueOnce(fakeCompactionResult(ENVELOPE));
+	it("uses the non-streaming transport with chunk-safe sequential folding for an adapted direct route", async () => {
+		const bigDirect = fakeModel("scaledown", "summarize-1", {
+			baseUrl: "https://api.scaledown.ai/v1",
+			maxTokens: 8_192,
+			contextWindow: 1_000_000,
+		});
+		const fake = fakeRegistry({ models: [sessionModel, bigDirect] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		hostCompactionModel = { provider: bigDirect.provider, modelId: bigDirect.id };
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("## Goal\n\nFix the off-by-one error."));
 		const session = createSummariserSession();
-		session.scaledownTransportProviders.add(directScaleDown.provider);
+		session.scaledownTransportProviders.add(bigDirect.provider);
 
 		const result = await handleSessionBeforeCompact(
-			fakeCompactEvent({ preparation: { ...preparation() } as never }),
+			fakeCompactEvent({
+				preparation: {
+					...preparation(),
+					isSplitTurn: true,
+					turnPrefixMessages: [
+						{ role: "user", content: [{ type: "text", text: "start of the turn" }], timestamp: 9 },
+					],
+				} as never,
+			}),
 			context.ctx,
 			session,
 		);
 
 		expect(compactMock).toHaveBeenCalledTimes(1);
 		const [prep, model, , , , , thinking, streamFn, , retry, , , summaryMaxTokens] = lastCall();
-		expect(model).toMatchObject({ provider: "scaledown", id: "summarize-1", maxTokens: 4_000 });
+		expect(model).toMatchObject({
+			provider: "scaledown",
+			id: "summarize-1",
+			maxTokens: 4_000,
+			contextWindow: 120_003,
+		});
 		expect(thinking).toBe("off");
 		expect(retry).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 2000 });
 		expect(summaryMaxTokens).toBe(4_000);
 		expect(typeof streamFn).toBe("function");
 		const shaped = prep as unknown as {
 			messagesToSummarize: { role: string }[];
-			turnPrefixMessages: unknown[];
+			turnPrefixMessages: { role: string }[];
 			isSplitTurn: boolean;
 		};
-		expect(shaped.messagesToSummarize).toHaveLength(1);
-		expect(shaped.messagesToSummarize[0]?.role).toBe("user");
-		expect(shaped.turnPrefixMessages).toEqual([]);
-		expect(shaped.isSplitTurn).toBe(false);
+		expect(shaped.messagesToSummarize.map((m) => m.role)).toEqual(["user", "user", "user"]);
+		expect(JSON.stringify(shaped.messagesToSummarize)).not.toContain('"role":"tool');
+		expect(shaped.isSplitTurn).toBe(true);
+		expect(shaped.turnPrefixMessages).toHaveLength(1);
 		expect(result?.compaction?.summary).toContain("off-by-one error");
 		expect(session.capabilityBlockedRefs.size).toBe(0);
+	});
+
+	it("reports direct chunk diagnostics and falls back when adapted direct compaction hits length", async () => {
+		const bigDirect = fakeModel("scaledown", "summarize-1", {
+			baseUrl: "https://api.scaledown.ai/v1",
+			maxTokens: 4_000,
+			contextWindow: 1_000_000,
+		});
+		const fake = fakeRegistry({ models: [sessionModel, bigDirect] });
+		const context = fakeContext({ modelRegistry: fake.registry, model: sessionModel, cwd });
+		hostCompactionModel = { provider: bigDirect.provider, modelId: bigDirect.id };
+		const session = createSummariserSession();
+		session.scaledownTransportProviders.add(bigDirect.provider);
+		compactMock.mockRejectedValueOnce(
+			new Error("Summarization failed: generation hit the token cap and the summary is incomplete"),
+		);
+		compactMock.mockResolvedValueOnce(fakeCompactionResult("session fallback summary"));
+
+		const result = await handleSessionBeforeCompact(
+			fakeCompactEvent({ preparation: { ...preparation(), tokensBefore: 500_000 } as never }),
+			context.ctx,
+			session,
+		);
+
+		expect(result?.compaction?.summary).toBe("session fallback summary");
+		expect(compactMock).toHaveBeenCalledTimes(2);
+		const warnings = context.notifications.filter((n) => n.type === "warning");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toContain("generation hit the token cap");
+		expect(warnings[0]?.message).toContain("500000 tokens, direct chunks at 48000 tokens");
+		expect(warnings[0]?.message).toContain("Falling back to session model session-provider/session-model");
 	});
 
 	it("still falls back to the session model when an adapted direct call genuinely fails", async () => {
