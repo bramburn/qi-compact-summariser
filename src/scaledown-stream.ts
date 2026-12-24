@@ -6,10 +6,12 @@
  * non-streaming fetch and replays the answer as synthetic stream events.
  *
  * It is transport only: no chunking, retries, budget logic, or summarisation
- * (R-SUMMODEL-006 as amended by ADR-0013). The response content is passed
- * through VERBATIM (including the JSON envelope) so the existing
- * `unwrapScaleDownSummary` / inner-`finish_reason` guard (R-SUMMODEL-027/028)
- * remains the single place that validates summaries.
+ * (R-SUMMODEL-006 as amended by ADR-0013). Each response envelope is unwrapped
+ * via `unwrapScaleDownSummary` (fail-closed) and any inner
+ * `finish_reason: "length"` is surfaced as `stopReason: "length"`. That lets
+ * qi's sequential chunk folding pass clean plain-text `<previous-summary>`
+ * between chunks and lets qi's own split-and-retry recover from per-chunk
+ * truncation while preserving R-SUMMODEL-007/027/028.
  *
  * Host wiring verified against qi 0.85.2:
  * - `compact()` calls `completeSummarization()`, which uses the caller-supplied
@@ -34,7 +36,12 @@ import type {
 import { calculateCost, createAssistantMessageEventStream } from "@bramburn/qi-ai";
 import type { ExtensionAPI, ModelRegistry } from "@bramburn/qi-coding-agent";
 import { debugLog } from "./debug.ts";
-import { isScaleDownSummariser, type ScaleDownModelLike, scaleDownRoute } from "./providers/scaledown.ts";
+import {
+	isScaleDownSummariser,
+	type ScaleDownModelLike,
+	scaleDownRoute,
+	unwrapScaleDownSummary,
+} from "./providers/scaledown.ts";
 
 /** Direct API output cap for `max_tokens` (probed 2026-12-22, ADR-0009 addendum 3). */
 export const SCALEDOWN_DIRECT_MAX_TOKENS = 4000;
@@ -195,16 +202,24 @@ export function streamScaleDownDirect(
 			if (typeof content !== "string" || content.length === 0) {
 				throw new Error("422: malformed response body (missing choices[0].message.content)");
 			}
-			// Pass the envelope through verbatim; unwrapScaleDownSummary owns parsing.
-			output.content.push({ type: "text", text: content });
-			output.stopReason = parsed.choices?.[0]?.finish_reason === "length" ? "length" : "stop";
+			// Unwrap the direct JSON envelope per call so qi's sequential folding
+			// receives plain-text summaries for `<previous-summary>`, and surface
+			// inner `finish_reason: "length"` as `stopReason: "length"` so qi's
+			// truncation guard and split-and-retry engage on every chunk
+			// (R-SUMMODEL-007/027/028, ADR-0013 addendum).
+			const unwrapped = unwrapScaleDownSummary(content);
+			if (!unwrapped.ok) {
+				throw new Error(`422: ${unwrapped.reason}`);
+			}
+			output.content.push({ type: "text", text: unwrapped.summary });
+			output.stopReason = parsed.choices?.[0]?.finish_reason === "length" || unwrapped.truncated ? "length" : "stop";
 			output.usage.input = parsed.usage?.prompt_tokens ?? 0;
 			output.usage.output = parsed.usage?.completion_tokens ?? 0;
 			output.usage.totalTokens = output.usage.input + output.usage.output;
 			calculateCost(model, output.usage);
 			stream.push({ type: "text_start", contentIndex: 0, partial: output });
-			stream.push({ type: "text_delta", contentIndex: 0, delta: content, partial: output });
-			stream.push({ type: "text_end", contentIndex: 0, content, partial: output });
+			stream.push({ type: "text_delta", contentIndex: 0, delta: unwrapped.summary, partial: output });
+			stream.push({ type: "text_end", contentIndex: 0, content: unwrapped.summary, partial: output });
 			stream.push({ type: "done", reason: output.stopReason === "length" ? "length" : "stop", message: output });
 			stream.end();
 		} catch (error) {

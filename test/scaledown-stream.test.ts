@@ -1,8 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Api, Context, Model } from "@bramburn/qi-ai";
+import { compact as hostCompact } from "@bramburn/qi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { classifyCompactionError } from "../src/errors.ts";
+import { shapeGatewayPreparation, shapeScaleDownGatewayModel } from "../src/providers/scaledown.ts";
 import {
 	isScaleDownDirectModel,
 	REQUEST_TIMEOUT_MS,
@@ -11,8 +13,9 @@ import {
 	streamScaleDownDirect,
 } from "../src/scaledown-stream.ts";
 
+const SUMMARY_TEXT = "The user asked to fix a failing test; the assistant found an off-by-one error.";
 const ENVELOPE = JSON.stringify({
-	summary: "The user asked to fix a failing test; the assistant found an off-by-one error.",
+	summary: SUMMARY_TEXT,
 	input_chars: 120,
 	output_chars: 90,
 	latency_ms: 200,
@@ -136,7 +139,7 @@ describe("streamScaleDownDirect: request shaping", () => {
 });
 
 describe("streamScaleDownDirect: response replay", () => {
-	it("emits the envelope verbatim as one text block with the expected event order", async () => {
+	it("unwraps the envelope and emits the summary text with the expected event order", async () => {
 		const server = await startServer((_req, res) => {
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end(
@@ -150,7 +153,7 @@ describe("streamScaleDownDirect: response replay", () => {
 
 		expect(events.map((event) => event.type)).toEqual(["start", "text_start", "text_delta", "text_end", "done"]);
 		expect(result.stopReason).toBe("stop");
-		expect(result.content).toEqual([{ type: "text", text: ENVELOPE }]);
+		expect(result.content).toEqual([{ type: "text", text: SUMMARY_TEXT }]);
 		expect(result.usage.input).toBe(123);
 		expect(result.usage.output).toBe(45);
 		expect(result.usage.totalTokens).toBe(168);
@@ -164,6 +167,29 @@ describe("streamScaleDownDirect: response replay", () => {
 		const { events, result } = await collect(streamScaleDownDirect(directModel(server.baseUrl), directContext()));
 		expect(result.stopReason).toBe("length");
 		expect(events.at(-1)?.type).toBe("done");
+	});
+
+	it("maps an inner finish_reason length to stopReason length even when outer is stop", async () => {
+		const truncatedEnvelope = JSON.stringify({ summary: "partial summary", finish_reason: "length" });
+		const server = await startServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ choices: [{ message: { content: truncatedEnvelope }, finish_reason: "stop" }] }));
+		});
+		const { events, result } = await collect(streamScaleDownDirect(directModel(server.baseUrl), directContext()));
+		expect(result.stopReason).toBe("length");
+		expect(result.content).toEqual([{ type: "text", text: "partial summary" }]);
+		expect(events.at(-1)?.type).toBe("done");
+	});
+
+	it("fails closed with 422 when the response envelope is malformed", async () => {
+		const server = await startServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ choices: [{ message: { content: "not json" }, finish_reason: "stop" }] }));
+		});
+		const { result } = await collect(streamScaleDownDirect(directModel(server.baseUrl), directContext()));
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("422:");
+		expect(classifyCompactionError(new Error(result.errorMessage ?? ""))).toBe("request");
 	});
 
 	it("rejects a response without choices[0].message.content as a request error", async () => {
@@ -340,5 +366,129 @@ describe("registerScaleDownDirectTransport", () => {
 				} as never,
 			),
 		]).toEqual([]);
+	});
+});
+
+describe("streamScaleDownDirect: host sequential folding", () => {
+	function largeMessages(count: number, charsPerMessage: number) {
+		return Array.from({ length: count }, (_, index) => ({
+			role: "user" as const,
+			content: [{ type: "text" as const, text: `msg-${index} ${"x".repeat(charsPerMessage)}` }],
+			timestamp: index + 1,
+		}));
+	}
+
+	it("folds multiple chunks sequentially with unwrapped plain-text previousSummary", async () => {
+		let call = 0;
+		const server = await startServer((_req, res) => {
+			call += 1;
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					choices: [
+						{
+							message: { content: JSON.stringify({ summary: `Chunk ${call} summary.`, finish_reason: "stop" }) },
+							finish_reason: "stop",
+						},
+					],
+					usage: { prompt_tokens: 100, completion_tokens: 20 },
+				}),
+			);
+		});
+
+		// 6 messages x ~60k chars (~15k tokens each = ~90k tokens total) with 20k chunk target -> multiple chunks.
+		const model = shapeScaleDownGatewayModel(directModel(server.baseUrl, { maxTokens: 4_000 }), "20000");
+		const rawPreparation = {
+			firstKeptEntryId: "entry-kept",
+			messagesToSummarize: largeMessages(6, 60_000),
+			turnPrefixMessages: [],
+			isSplitTurn: false,
+			tokensBefore: 90_000,
+			previousSummary: undefined,
+			fileOps: { read: new Set(["src/a.ts"]), written: new Set(), edited: new Set() },
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		};
+		const shaped = shapeGatewayPreparation(rawPreparation as never, model, "20000");
+
+		const result = await hostCompact(
+			shaped.preparation,
+			model,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			"off",
+			streamScaleDownDirect,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			4_000,
+		);
+
+		expect(server.requests.length).toBeGreaterThanOrEqual(2);
+		const secondUserMsg = (server.requests[1]?.body.messages as Array<{ role: string; content: string }>).find(
+			(m) => m.role === "user",
+		);
+		expect(secondUserMsg?.content).toContain("<previous-summary>\nChunk 1 summary.\n</previous-summary>");
+		expect(secondUserMsg?.content).not.toContain('"finish_reason"');
+		expect(result.summary).toContain(`Chunk ${server.requests.length} summary.`);
+		expect(result.summary).toContain("<read-files>\nsrc/a.ts\n</read-files>");
+	});
+
+	it("triggers host split-and-retry when a chunk returns inner finish_reason length", async () => {
+		let call = 0;
+		const server = await startServer((_req, res) => {
+			call += 1;
+			res.writeHead(200, { "content-type": "application/json" });
+			// First call hits inner length with outer stop -> host splits the chunk in half and retries.
+			const envelope =
+				call === 1
+					? JSON.stringify({ summary: "truncated chunk", finish_reason: "length" })
+					: JSON.stringify({ summary: `Recovered part ${call}.`, finish_reason: "stop" });
+			res.end(
+				JSON.stringify({
+					choices: [{ message: { content: envelope }, finish_reason: "stop" }],
+					usage: { prompt_tokens: 100, completion_tokens: 20 },
+				}),
+			);
+		});
+
+		const model = shapeScaleDownGatewayModel(directModel(server.baseUrl, { maxTokens: 4_000 }), "20000");
+		const rawPreparation = {
+			firstKeptEntryId: "entry-kept",
+			messagesToSummarize: largeMessages(4, 12_000),
+			turnPrefixMessages: [],
+			isSplitTurn: false,
+			tokensBefore: 12_000,
+			previousSummary: undefined,
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		};
+		const shaped = shapeGatewayPreparation(rawPreparation as never, model, "20000");
+
+		const result = await hostCompact(
+			shaped.preparation,
+			model,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			"off",
+			streamScaleDownDirect,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			4_000,
+		);
+
+		// 1 initial truncated attempt + 2 split halves = 3 calls.
+		expect(server.requests).toHaveLength(3);
+		const thirdUserMsg = (server.requests[2]?.body.messages as Array<{ role: string; content: string }>).find(
+			(m) => m.role === "user",
+		);
+		expect(thirdUserMsg?.content).toContain("<previous-summary>\nRecovered part 2.\n</previous-summary>");
+		expect(result.summary).toBe("Recovered part 3.");
 	});
 });
